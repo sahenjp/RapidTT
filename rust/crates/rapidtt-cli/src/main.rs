@@ -136,8 +136,7 @@ fn levels(name: &str, cards: Option<usize>, file: Option<&Path>) -> CliResult {
 fn serve(args: ServeArgs) -> CliResult {
     let (spec, profile) = parse_model_spec(&args.model).map_err(|e| e.to_string())?;
     eprintln!(
-        "rapidtt: serving {}:{} with the CPU mock engine: replies are placeholder tokens. \
-         Inference on cards uses bin/rapidtt serve (Python/TT-Metal).",
+        "rapidtt: serving {}:{} with the CPU mock engine (replies are placeholder tokens; no card backend is wired yet).",
         spec.id, profile.level
     );
     let loopback = ["127.0.0.1", "::1", "localhost"].contains(&args.host.as_str());

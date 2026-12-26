@@ -52,7 +52,14 @@ target_include_directories(rapidtt_parity_test PRIVATE
 target_link_libraries(rapidtt_parity_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 
 enable_testing()
-add_test(
-  NAME rapidtt_parity_test
-  COMMAND rapidtt_parity_test "${RAPIDTT_PARITY_REF_LIB}" "${RAPIDTT_PARITY_CANDIDATE_LIB}"
-)
+if(RAPIDTT_PARITY_REF_LIB AND RAPIDTT_PARITY_CANDIDATE_LIB)
+  add_test(
+    NAME rapidtt_parity_test
+    COMMAND rapidtt_parity_test "${RAPIDTT_PARITY_REF_LIB}" "${RAPIDTT_PARITY_CANDIDATE_LIB}"
+  )
+elseif(TARGET rapidtt_c)
+  add_test(
+    NAME rapidtt_parity_test
+    COMMAND rapidtt_parity_test $<TARGET_FILE:rapidtt_c>
+  )
+endif()

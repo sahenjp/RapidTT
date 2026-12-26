@@ -1707,12 +1707,20 @@ struct Test {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <reference.so> <candidate.so> [--skip-missing] [--ulp N] [--filter text]\n", argv[0]);
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s <candidate.so> [other.so] [--skip-missing] [--ulp N] [--filter text]\n",
+                     argv[0]);
         return 2;
     }
+    const char* ref_path = argv[1];
+    const char* cand_path = argv[1];
+    int arg_start = 2;
+    if (argc >= 3 && argv[2][0] != '-') {
+        cand_path = argv[2];
+        arg_start = 3;
+    }
     std::string filter;
-    for (int i = 3; i < argc; ++i) {
+    for (int i = arg_start; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--skip-missing") g_skip_missing = true;
         else if (a == "--ulp" && i + 1 < argc) g_ulp = std::atoi(argv[++i]);
@@ -1722,7 +1730,7 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    const Api A = load(argv[1]), B = load(argv[2]);
+    const Api A = load(ref_path), B = load(cand_path);
 
     const Test tests[] = {
         {"rotate", t_rotate},
@@ -1763,6 +1771,6 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("\n%d checks, %d failures, %d skipped (reference: %s, candidate: %s)\n", T.checks, T.failures, T.skips,
-                argv[1], argv[2]);
+                ref_path, cand_path);
     return T.failures ? 1 : 0;
 }

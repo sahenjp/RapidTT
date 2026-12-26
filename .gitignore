@@ -1,9 +1,5 @@
-__pycache__/
-.venv/
 /build/
-/runtime/
-/weights/
-*.gguf
-*.gguf.part
-*.npy
 /rust/target/
+*.o
+*.so
+*.a
