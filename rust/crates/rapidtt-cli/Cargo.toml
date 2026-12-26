@@ -1,0 +1,16 @@
+[package]
+name = "rapidtt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rapidtt"
+path = "src/main.rs"
+
+[dependencies]
+clap = { workspace = true }
+rapidtt-core = { path = "../rapidtt-core" }
+rapidtt-server = { path = "../rapidtt-server" }
+tokio = { workspace = true }
+tracing-subscriber = { workspace = true }

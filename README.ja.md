@@ -2,6 +2,64 @@
 
 [English](README.md)
 
+[Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) のフォーク。既存の Python/C++ ランタイムと Tenstorrent Blackhole 用デバイスカーネルを残したまま、ホスト側の処理を x86-64 アセンブリ・C11・C++20・Rust へ移植した構成を追加している。
+
+## ネイティブ移植（Rust / C11 / C++20 / x86-64 ASM）
+
+既存の `rapidtt/`・`native/`・`rapidtt/kernels/` はそのまま残しているため、実機での `bin/rapidtt` の動作には影響しない。追加した4つのディレクトリは次の役割に分かれる。
+
+| ディレクトリ | 言語 | 役割 |
+|---|---|---|
+| `asm/` | x86-64 GAS (AVX2/FMA/F16C) | ベクトル回転・結合・残差・Sinkhorn・top-6・下書き内積・FP16/BF16・TB1920 パケットのホットパス（内部シンボルは `.hidden`） |
+| `csrc/` | C11 + OpenMP | TT-Metal 依存外の `native/` 14モジュールを純 C11 へ移植（`librapidtt_c.so` / `librapidtt_c_static.a`、49個の `rapid_*` シンボルを互換エクスポート） |
+| `cpp/` | C++20 | preload 可能な TT-Metal トレース配置フック（`librapidtt_places.so`）、ファブリックフック（`librapidtt_fabric.so`）、既存 `librapidtt.so` とのパリティ検証バイナリ（`rapidtt_parity_test`） |
+| `rust/` | Rust ワークスペース | `rapidtt-sys`（FFI と CMake ビルド）、`rapidtt-core`（NumPy PCG64 互換サンプラー・バッチスケジューラ・モデル定義）、`rapidtt-formats`（DeepSeek V4.1 / Glimmer 1.5 / Mistral 5 / Qwen4 の入出力パーサー）、`rapidtt-server`（OpenAI `/v1/chat/completions`・Anthropic `/v1/messages` HTTP/SSE）、`rapidtt-cli` |
+
+### 必要なもの
+
+- Linux x86-64（AVX2 / FMA / F16C、`x86-64-v3`）
+- GCC（C11/C++20、OpenMP）、CMake 3.22 以降、Rust 1.80 以降（`cargo`）
+
+### ビルドと検証
+
+元の `native/`、C11+ASM 版、C++20 ターゲットをビルドし、`librapidtt.so` と `librapidtt_c.so` のパリティを検証する。
+
+```sh
+cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release && cmake --build build/native -j"$(nproc)"
+cmake -S csrc -B build/csrc -DCMAKE_BUILD_TYPE=Release && cmake --build build/csrc -j"$(nproc)"
+cmake -S cpp -B build/cpp -DCMAKE_BUILD_TYPE=Release && cmake --build build/cpp -j"$(nproc)"
+./build/cpp/rapidtt_parity_test ./build/native/librapidtt.so ./build/csrc/librapidtt_c.so
+```
+
+Rust ワークスペースのテスト（`rapidtt-sys` が `csrc/` と `asm/` を自動でビルドしてリンクする）。
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --workspace
+```
+
+### Rust CLI の使い方
+
+```sh
+# ホストの RAM / カード枚数に収まる精度段階を確認（カード未検出時は 32 GiB/枚で試算）
+cargo run --manifest-path rust/Cargo.toml --release -p rapidtt-cli -- levels qwen4-35b-a3b
+
+# ホスト側 C11 + ASM カーネルの動作・時間計測
+cargo run --manifest-path rust/Cargo.toml --release -p rapidtt-cli -- bench --iters 20
+
+# HTTP/SSE サーバー起動（OpenAI / Anthropic 互換、モックバックエンド）
+cargo run --manifest-path rust/Cargo.toml --release -p rapidtt-cli -- serve qwen4-35b-a3b --host 127.0.0.1 --port 8001
+```
+
+### 現在の制約
+
+- **カード実機推論は Python 側を使用**：`rapidtt-cli serve` はプロトコル・フォーマット・スケジューラ・サンプラー確認用のモックエンジンで動く。Blackhole p150 での推論は既存の `bin/rapidtt serve` を使う。
+- **TT-Metal ファブリックのビルド**：`cpp/src/fabric_bridge.cpp` は既定でスタンドアロンビルドになる。`-DRAPIDTT_WITH_TT_METAL=ON` には TT-Metal ヘッダが必要で、実機では未検証。
+- **エンドポイント**：`rapidtt-server` が提供するのは `/health`・`/v1/models`・`/v1/chat/completions`・`/v1/messages`。`/v1/messages/count_tokens` は未実装で、Anthropic 形式の 404 を返す。
+
+---
+
+## 本家 RapidTT
+
 Tenstorrent のカード Blackhole p150 で、大きな言語モデルを動かす推論エンジン。OpenAI 互換と Anthropic 互換の HTTP サーバーとして使う。
 
 > [!WARNING]

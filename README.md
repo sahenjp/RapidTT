@@ -2,6 +2,64 @@
 
 [日本語](README.ja.md)
 
+Fork of [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) adding a host-side native port in x86-64 assembly, C11, C++20, and Rust alongside the upstream Python/C++ runtime and Tenstorrent Blackhole device kernels.
+
+## Native Host Port (Rust / C11 / C++20 / x86-64 ASM)
+
+Upstream `rapidtt/`, `native/`, and `rapidtt/kernels/` are kept intact so the existing Python runtime and card kernels continue to work unchanged. The ported layers live in four top-level directories:
+
+| Directory | Language | Role |
+|---|---|---|
+| `asm/` | x86-64 GAS (AVX2/FMA/F16C) | Hot-path vector, Sinkhorn, top-6, draft dot, FP16/BF16, and TB1920 packet kernels (`.hidden` internal symbols) |
+| `csrc/` | C11 + OpenMP | Pure C11 port of the 14 non-TT-Metal `native/` modules (`librapidtt_c.so` / `librapidtt_c_static.a`, 49 exported `rapid_*` symbols) |
+| `cpp/` | C++20 | Preloadable TT-Metal trace-placement hook (`librapidtt_places.so`), fabric hook (`librapidtt_fabric.so`), and the dual-`dlopen` parity test (`rapidtt_parity_test`) |
+| `rust/` | Rust workspace | `rapidtt-sys` (FFI + CMake build), `rapidtt-core` (sampler with NumPy PCG64 parity, batch scheduler, model catalog), `rapidtt-formats` (DeepSeek V4.1, Glimmer 1.5, Mistral 5, Qwen4), `rapidtt-server` (OpenAI `/v1/chat/completions` and Anthropic `/v1/messages` HTTP/SSE), and `rapidtt-cli` |
+
+### Requirements
+
+- Linux x86-64 with AVX2, FMA, and F16C (`x86-64-v3`)
+- GCC (C11/C++20, OpenMP), CMake 3.22+, and Rust 1.80+ (`cargo`)
+
+### Build & Verify
+
+Build the upstream reference library, the C11+ASM library, and the C++20 targets, then run the parity suite comparing `librapidtt.so` against `librapidtt_c.so`:
+
+```sh
+cmake -S . -B build/native -DCMAKE_BUILD_TYPE=Release && cmake --build build/native -j"$(nproc)"
+cmake -S csrc -B build/csrc -DCMAKE_BUILD_TYPE=Release && cmake --build build/csrc -j"$(nproc)"
+cmake -S cpp -B build/cpp -DCMAKE_BUILD_TYPE=Release && cmake --build build/cpp -j"$(nproc)"
+./build/cpp/rapidtt_parity_test ./build/native/librapidtt.so ./build/csrc/librapidtt_c.so
+```
+
+Build and test the Rust workspace (links `csrc/` + `asm/` automatically via `rapidtt-sys`):
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --workspace
+```
+
+### Rust CLI
+
+```sh
+# Precision levels that fit the current host (estimates 32 GiB/card when no cards are present)
+cargo run --manifest-path rust/Cargo.toml --release -p rapidtt-cli -- levels qwen4-35b-a3b
+
+# Host C11 + ASM kernel microbenchmark
+cargo run --manifest-path rust/Cargo.toml --release -p rapidtt-cli -- bench --iters 20
+
+# HTTP/SSE server (OpenAI + Anthropic endpoints, mock backend)
+cargo run --manifest-path rust/Cargo.toml --release -p rapidtt-cli -- serve qwen4-35b-a3b --host 127.0.0.1 --port 8001
+```
+
+### Current Limits
+
+- **Card execution stays in Python:** `rapidtt-cli serve` runs a CPU mock engine for protocol, format, scheduler, and sampler testing. Real Blackhole p150 inference uses upstream `bin/rapidtt serve`.
+- **TT-Metal fabric build:** `cpp/src/fabric_bridge.cpp` compiles standalone by default; building with `-DRAPIDTT_WITH_TT_METAL=ON` requires TT-Metal headers and has not been verified on hardware.
+- **Endpoints:** `rapidtt-server` serves `/health`, `/v1/models`, `/v1/chat/completions`, and `/v1/messages`. `/v1/messages/count_tokens` is not implemented and returns an Anthropic-formatted 404.
+
+---
+
+## Upstream RapidTT
+
 An inference engine for large language models on Blackhole p150 cards of Tenstorrent. It is used as an HTTP server that speaks the APIs of OpenAI and of Anthropic.
 
 > [!WARNING]

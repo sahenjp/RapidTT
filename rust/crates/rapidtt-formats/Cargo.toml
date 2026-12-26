@@ -1,0 +1,14 @@
+[package]
+name = "rapidtt-formats"
+description = "Chat prompt rendering and streaming reply parsing for RapidTT model formats."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+# Tool schemas and arguments are rendered in the order clients wrote them.
+serde_json = { workspace = true, features = ["preserve_order"] }
+thiserror = { workspace = true }
+# Tool call ids.
+uuid = { workspace = true }
