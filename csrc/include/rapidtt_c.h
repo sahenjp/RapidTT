@@ -191,6 +191,19 @@ int rapid_sample_told(const uint32_t *const *told, const RapidForm *form,
 int rapid_sample_rows(const float *input, int n, const RapidOptions *o,
                       const double *u, int *output);
 
+// ---- places.c ----
+// Stores the toggle; returns the number of traces re-placed (always 0 here).
+int rapid_kernel_places(int mode);
+// Returns modeled stall in ns, or -1 if infeasible. out: two entries per program.
+int64_t rapid_kernel_places_try(int count, const int *kernels,
+                                const uint32_t *rest, const uint32_t *big,
+                                uint32_t ring_size, int64_t *out);
+
+// ---- fabric.c ----
+void rapid_prefetch_here(int rank, int count);
+int rapid_prefetch_asked(void);
+int rapid_pair_context(int r, int in, int out);
+
 #ifdef __cplusplus
 }
 #endif

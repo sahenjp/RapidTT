@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   native:
-    name: C11 / ASM / C++20
+    name: C11 / ASM
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,7 +24,7 @@ jobs:
       - name: Check ABI exports and TLS size
         run: |
           test "$(nm -D --defined-only build/csrc/librapidtt_c.so | grep -c 'rapid_asm_' || true)" -eq 0
-          test "$(nm -D --defined-only build/csrc/librapidtt_c.so | grep -c ' rapid_')" -eq 49
+          test "$(nm -D --defined-only build/csrc/librapidtt_c.so | grep -c ' rapid_')" -eq 54
           tls_hex=$(readelf -lW build/csrc/librapidtt_c.so | awk '$1 == "TLS" { print $6 }')
           if [ -n "$tls_hex" ]; then
             tls_bytes=$((tls_hex))

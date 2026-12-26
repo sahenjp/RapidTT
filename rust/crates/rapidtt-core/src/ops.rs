@@ -538,6 +538,42 @@ pub fn await_words(words: &[&AtomicU32], number: u32, seconds: f64) -> Result<bo
     }
 }
 
+/// Plans L1 ring offsets for a trace, returning the modeled stall in ns.
+///
+/// Writes `[arguments, kernels]` offsets per program into `out` (kernels -1: not
+/// resent). Returns -1 and leaves `out` untouched when no placement is possible.
+pub fn kernel_places_try(
+    kernels: &[i32],
+    rest: &[u32],
+    big: &[u32],
+    ring_size: u32,
+    out: &mut [i64],
+) -> Result<i64> {
+    let count = kernels.len();
+    for (context, actual) in [("places rest", rest.len()), ("places big", big.len())] {
+        if actual != count {
+            return Err(CoreError::DimensionMismatch {
+                context,
+                expected: count,
+                actual,
+            });
+        }
+    }
+    check_len("places out", product(count, 2)?, out.len())?;
+    let count = dimension(count)?;
+
+    Ok(unsafe {
+        rapidtt_sys::rapid_kernel_places_try(
+            count,
+            kernels.as_ptr(),
+            rest.as_ptr(),
+            big.as_ptr(),
+            ring_size,
+            out.as_mut_ptr(),
+        )
+    })
+}
+
 /// RAII wrapper for the C engram host/card two-level cache and reader thread.
 pub struct EngramHandle {
     ptr: NonNull<c_void>,
@@ -767,6 +803,40 @@ mod tests {
         assert!(matches!(
             dimension::<c_int, _>(usize::MAX),
             Err(CoreError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn kernel_places_are_deterministic_and_reject_infeasible() {
+        let kernels = [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2];
+        let rest = [64; 12];
+        let big = [4096; 12];
+        let mut first = [0; 24];
+        let mut second = [0; 24];
+        let late = kernel_places_try(&kernels, &rest, &big, 1 << 16, &mut first).unwrap();
+        assert!(late >= 0);
+        assert_eq!(
+            kernel_places_try(&kernels, &rest, &big, 1 << 16, &mut second).unwrap(),
+            late
+        );
+        assert_eq!(first, second);
+        let top = (1 << 16) - 8 * 64;
+        for (i, at) in first.as_chunks::<2>().0.iter().enumerate() {
+            assert_eq!(at[0], top + (i as i64 % 8) * 64);
+            assert!(at[1] == -1 || (0..=top - 4096).contains(&at[1]));
+        }
+
+        let mut out = [7; 24];
+        for (ids, ring) in [(kernels, 4096), ([-1; 12], 1 << 16)] {
+            assert_eq!(
+                kernel_places_try(&ids, &rest, &big, ring, &mut out).unwrap(),
+                -1
+            );
+        }
+        assert_eq!(out, [7; 24]);
+        assert!(matches!(
+            kernel_places_try(&kernels, &rest, &big, 1 << 16, &mut out[..23]),
+            Err(CoreError::DimensionMismatch { .. })
         ));
     }
 

@@ -20,7 +20,7 @@ target_include_directories(rapidtt_c_sampler PRIVATE ${RAPIDTT_C_INCLUDES})
 target_compile_options(rapidtt_c_sampler PRIVATE -std=c11 -O3 -march=x86-64-v3 -fPIC -Wall -Wextra)
 
 add_library(rapidtt_c_rest OBJECT
-  drafts.c engram.c hyper.c ldlq.c live.c mail.c ngram.c ngrams.c packets.c patches.c rows.c tiles.c vector.c
+  drafts.c engram.c fabric.c hyper.c ldlq.c live.c mail.c ngram.c ngrams.c packets.c patches.c places.c rows.c tiles.c vector.c
   ../asm/drafts_avx2.S ../asm/hyper_avx2.S ../asm/packets_avx2.S ../asm/rows_avx2.S ../asm/vector_avx2.S)
 set_target_properties(rapidtt_c_rest PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(rapidtt_c_rest PRIVATE ${RAPIDTT_C_INCLUDES})
@@ -45,3 +45,14 @@ foreach(target rapidtt_c rapidtt_c_static)
 endforeach()
 target_link_libraries(rapidtt_c PRIVATE ${RAPIDTT_C_LIBS})
 target_link_libraries(rapidtt_c_static PUBLIC ${RAPIDTT_C_LIBS})
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/parity_test.c")
+  add_executable(rapidtt_parity_test tests/parity_test.c)
+  target_include_directories(rapidtt_parity_test PRIVATE ${RAPIDTT_C_INCLUDES})
+  target_compile_options(rapidtt_parity_test PRIVATE -std=c11 -O2 -Wall -Wextra)
+  target_link_libraries(rapidtt_parity_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS} m)
+  add_dependencies(rapidtt_parity_test rapidtt_c)
+  # No effect unless enable_testing() is active.
+  add_test(NAME rapidtt_parity_test
+    COMMAND rapidtt_parity_test $<TARGET_FILE:rapidtt_c>)
+endif()

@@ -453,4 +453,20 @@ extern "C" {
         u: *const f64,
         output: *mut c_int,
     ) -> c_int;
+
+    // places.c
+    pub fn rapid_kernel_places(mode: c_int) -> c_int;
+    pub fn rapid_kernel_places_try(
+        count: c_int,
+        kernels: *const c_int,
+        rest: *const u32,
+        big: *const u32,
+        ring_size: u32,
+        out: *mut i64,
+    ) -> i64;
+
+    // fabric.c
+    pub fn rapid_prefetch_here(rank: c_int, count: c_int);
+    pub fn rapid_prefetch_asked() -> c_int;
+    pub fn rapid_pair_context(r: c_int, fd_in: c_int, fd_out: c_int) -> c_int;
 }
