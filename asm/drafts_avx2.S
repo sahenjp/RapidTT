@@ -3,42 +3,52 @@
         .text
 
 // float rapid_asm_draft_dot(const float *gate, const float *to, int rank)
-// Products are 8-wide; adds stay in element order, as the C++ build rounds.
+// 16-wide unrolled AVX2 accumulation without FMA contraction (-ffp-contract=off).
         .globl  rapid_asm_draft_dot
         .hidden rapid_asm_draft_dot
         .type   rapid_asm_draft_dot, @function
         .p2align 4
 rapid_asm_draft_dot:
         .cfi_startproc
-        vxorps  %xmm0, %xmm0, %xmm0
+        vxorps  %ymm0, %ymm0, %ymm0
+        vxorps  %ymm1, %ymm1, %ymm1
         movslq  %edx, %rdx
         xorl    %eax, %eax
         movq    %rdx, %rcx
-        andq    $-8, %rcx
+        andq    $-16, %rcx
         jle     2f
-1:      vmovups (%rdi,%rax,4), %ymm1
-        vmulps  (%rsi,%rax,4), %ymm1, %ymm1
-        vextractf128 $1, %ymm1, %xmm2
-        .irp    x,1,2
-        vaddss  %xmm\x, %xmm0, %xmm0
-        vmovshdup %xmm\x, %xmm3
-        vaddss  %xmm3, %xmm0, %xmm0
-        vmovhlps %xmm\x, %xmm\x, %xmm3
-        vaddss  %xmm3, %xmm0, %xmm0
-        vshufps $0xff, %xmm\x, %xmm\x, %xmm3
-        vaddss  %xmm3, %xmm0, %xmm0
-        .endr
-        addq    $8, %rax
+1:      vmovups (%rdi,%rax,4), %ymm2
+        vmovups 32(%rdi,%rax,4), %ymm3
+        vmulps  (%rsi,%rax,4), %ymm2, %ymm2
+        vmulps  32(%rsi,%rax,4), %ymm3, %ymm3
+        vaddps  %ymm2, %ymm0, %ymm0
+        vaddps  %ymm3, %ymm1, %ymm1
+        addq    $16, %rax
         cmpq    %rcx, %rax
         jl      1b
-2:      cmpq    %rdx, %rax
+2:      vaddps  %ymm1, %ymm0, %ymm0
+        movq    %rdx, %rcx
+        andq    $-8, %rcx
+        cmpq    %rcx, %rax
         jge     3f
+        vmovups (%rdi,%rax,4), %ymm2
+        vmulps  (%rsi,%rax,4), %ymm2, %ymm2
+        vaddps  %ymm2, %ymm0, %ymm0
+        addq    $8, %rax
+3:      vextractf128 $1, %ymm0, %xmm1
+        vaddps  %xmm1, %xmm0, %xmm0
+        vmovhlps %xmm0, %xmm0, %xmm1
+        vaddps  %xmm1, %xmm0, %xmm0
+        vmovshdup %xmm0, %xmm1
+        vaddss  %xmm1, %xmm0, %xmm0
+4:      cmpq    %rdx, %rax
+        jge     5f
         vmovss  (%rdi,%rax,4), %xmm1
         vmulss  (%rsi,%rax,4), %xmm1, %xmm1
         vaddss  %xmm1, %xmm0, %xmm0
         incq    %rax
-        jmp     2b
-3:      vzeroupper
+        jmp     4b
+5:      vzeroupper
         ret
         .cfi_endproc
         .size   rapid_asm_draft_dot, .-rapid_asm_draft_dot
