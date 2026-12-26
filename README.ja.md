@@ -2,16 +2,15 @@
 
 [English](README.md)
 
-Rust・C11・x86-64 アセンブリで実装したホスト側 LLM 推論ランタイムおよびネイティブ演算ライブラリ（[Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) ベース）。ビルド・テスト・実行のどれにも Python や C++ は要らない。
+Rust・C11・x86-64 アセンブリだけで組んだ最小構成のホスト側 LLM 推論ランタイムおよびネイティブ演算ライブラリ（[Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) ベース）。ビルド・テスト・実行のどれにも Python や C++ は要らない。
 
 ## 構成
 
 | ディレクトリ | 言語 | 内容 |
 |---|---|---|
-| `asm/` | x86-64 GAS (AVX2, FMA, F16C) | ヘッド回転・Expert 結合/残差・4x4 Sinkhorn・top-6・下書き内積・FP16/BF16 変換・TB1920 パケット展開のホットパス（内部シンボルは `.hidden`） |
-| `csrc/` | C11 + OpenMP | 54個の `rapid_*` シンボルを公開するホストライブラリ（`librapidtt_c.so` / `librapidtt_c_static.a`）。サンプリング、Engram キャッシュ、n-gram I/O（`io_uring` / `pread`）、LDLQ・タイル量子化、画像パッチ詰め、Attention スケジューリング、トレース配置プランナ、ファブリック状態、純 C11 テストスイート（`csrc/tests/parity_test.c`） |
-| `rust/` | Rust ワークスペース | `rapidtt-sys`（FFI と CMake ビルド）、`rapidtt-core`（NumPy 互換 PCG64 サンプラー・バッチスケジューラ・モデル定義）、`rapidtt-formats`（DeepSeek V4.1 / Muse Glimmer 1.5 / Mistral 5 / Qwen4）、`rapidtt-server`（OpenAI / Anthropic HTTP・SSE）、`rapidtt-cli` |
-| `config/` | JSON / textproto | モデル・精度・機械定義 |
+| `asm/` | x86-64 GAS (AVX2, FMA, F16C) | 7個の `.hidden` ホットパスカーネル（ヘッド回転・Expert 結合/残差・top-6・4x4 Sinkhorn・二乗ノルム・TB1920 パケット展開） |
+| `csrc/` | C11 + OpenMP | ホストライブラリ（`librapidtt_c.so` / `librapidtt_c_static.a`、`vector`・`hyper`・`packets`・`sampler` の10シンボルを公開）と純 C11 テストスイート（`csrc/tests/parity_test.c`） |
+| `rust/` | Rust ワークスペース | `rapidtt-sys`（FFI と CMake ビルド）、`rapidtt-core`（安全ラッパ・NumPy 互換 PCG64 サンプラー・バッチスケジューラ・モデル定義）、`rapidtt-formats`（DeepSeek V4.1 / Muse Glimmer 1.5 / Mistral 5 / Qwen4）、`rapidtt-server`（OpenAI / Anthropic HTTP・SSE）、`rapidtt-cli` |
 
 ## 必要なもの
 
@@ -72,7 +71,7 @@ HTTP エンドポイント：
 
 ## 現在の制約
 
-- **カード実機バックエンドは未接続**：`bin/rapidtt serve` は HTTP/SSE・パーサー・スケジューラ・サンプラー確認用の CPU モックエンジンで動く。Tenstorrent Blackhole p150 向けのデバイスカーネルおよび TT-Metal C++ フックは本家 [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) を参照。
+- **カード実機バックエンドは未接続**：`bin/rapidtt serve` は HTTP/SSE・パーサー・スケジューラ・サンプラー確認用の CPU モックエンジンで動く。Tenstorrent Blackhole p150 向けのデバイスカーネルは本家 [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) を参照。
 - **未実装エンドポイント**：`/v1/messages/count_tokens` は未実装で、Anthropic 形式の 404 を返す。
 
 ## ライセンス

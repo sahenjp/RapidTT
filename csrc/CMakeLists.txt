@@ -20,8 +20,8 @@ target_include_directories(rapidtt_c_sampler PRIVATE ${RAPIDTT_C_INCLUDES})
 target_compile_options(rapidtt_c_sampler PRIVATE -std=c11 -O3 -march=x86-64-v3 -fPIC -Wall -Wextra)
 
 add_library(rapidtt_c_rest OBJECT
-  drafts.c engram.c fabric.c hyper.c ldlq.c live.c mail.c ngram.c ngrams.c packets.c patches.c places.c rows.c tiles.c vector.c
-  ../asm/drafts_avx2.S ../asm/hyper_avx2.S ../asm/packets_avx2.S ../asm/rows_avx2.S ../asm/vector_avx2.S)
+  hyper.c packets.c vector.c
+  ../asm/hyper_avx2.S ../asm/packets_avx2.S ../asm/vector_avx2.S)
 set_target_properties(rapidtt_c_rest PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(rapidtt_c_rest PRIVATE ${RAPIDTT_C_INCLUDES})
 target_compile_options(rapidtt_c_rest PRIVATE

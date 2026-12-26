@@ -293,7 +293,7 @@ pub fn parse_model_spec(spec_str: &str) -> Result<(&'static ModelSpec, &'static 
     Ok((model, profile))
 }
 
-/// Hardware description matching `config/machines/*.json` (`machine.json`).
+/// Hardware description of a machine and its cards.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MachineInfo {
     pub hosts: Vec<String>,

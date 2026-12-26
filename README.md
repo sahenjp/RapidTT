@@ -2,16 +2,15 @@
 
 [日本語](README.ja.md)
 
-Host-side LLM inference runtime and native kernel library written in Rust, C11, and x86-64 assembly, based on [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT). No Python or C++ is required to build, test, or run this repository.
+Minimal host-side LLM inference runtime and native kernel library written in Rust, C11, and x86-64 assembly, based on [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT). No Python or C++ is required to build, test, or run.
 
 ## Layout
 
 | Directory | Language | What it contains |
 |---|---|---|
-| `asm/` | x86-64 GAS (AVX2, FMA, F16C) | Hot-path kernels for head rotation, expert combine/residual, 4x4 Sinkhorn, top-6 routing, draft dot products, FP16/BF16 conversion, and TB1920 packet unpacking. Internal symbols are `.hidden`. |
-| `csrc/` | C11 + OpenMP | Host library (`librapidtt_c.so` / `librapidtt_c_static.a`, 54 exported `rapid_*` symbols): sampling, Engram cache, n-gram I/O (`io_uring` / `pread`), LDLQ and tile quantization, vision patch packing, attention scheduling, simulated-annealing trace placement, fabric state, and the pure C11 test suite (`csrc/tests/parity_test.c`). |
-| `rust/` | Rust workspace | `rapidtt-sys` (FFI and CMake build), `rapidtt-core` (NumPy-compatible PCG64 sampler, batch scheduler, model catalog), `rapidtt-formats` (DeepSeek V4.1, Muse Glimmer 1.5, Mistral 5, Qwen4), `rapidtt-server` (OpenAI and Anthropic HTTP/SSE), and `rapidtt-cli`. |
-| `config/` | JSON / textproto | Model, precision, and machine definitions. |
+| `asm/` | x86-64 GAS (AVX2, FMA, F16C) | 7 `.hidden` hot-path kernels: head rotation, expert combine/residual, top-6 routing, 4x4 Sinkhorn, norm-sq, and TB1920 packet unpacking. |
+| `csrc/` | C11 + OpenMP | Host library (`librapidtt_c.so` / `librapidtt_c_static.a`, 10 exported `rapid_*` symbols: `vector`, `hyper`, `packets`, `sampler`) and the C11 test suite (`csrc/tests/parity_test.c`). |
+| `rust/` | Rust workspace | `rapidtt-sys` (FFI + CMake build), `rapidtt-core` (safe ops, NumPy-compatible PCG64 sampler, batch scheduler, model catalog), `rapidtt-formats` (DeepSeek V4.1, Muse Glimmer 1.5, Mistral 5, Qwen4), `rapidtt-server` (OpenAI and Anthropic HTTP/SSE), and `rapidtt-cli`. |
 
 ## Requirements
 
@@ -34,7 +33,7 @@ To compare `librapidtt_c.so` against another compatible shared library (for exam
 ./build/csrc/rapidtt_parity_test /path/to/reference/librapidtt.so ./build/csrc/librapidtt_c.so
 ```
 
-Build and test the Rust workspace (`rapidtt-sys` compiles and links `csrc/` and `asm/` automatically):
+Build and test the Rust workspace (`rapidtt-sys` builds and links `csrc/` and `asm/` automatically):
 
 ```sh
 cargo test --manifest-path rust/Cargo.toml --workspace
@@ -72,7 +71,7 @@ HTTP endpoints:
 
 ## Current Limits
 
-- **No card execution backend yet:** `bin/rapidtt serve` runs a CPU mock engine for exercising the HTTP/SSE protocol, format parsers, scheduler, and sampler. Tenstorrent Blackhole p150 device kernels and TT-Metal C++ interposition hooks live in upstream [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT).
+- **No card execution backend yet:** `bin/rapidtt serve` runs a CPU mock engine for exercising the HTTP/SSE protocol, format parsers, scheduler, and sampler. Tenstorrent Blackhole p150 device kernels live in upstream [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT).
 - **Unimplemented endpoint:** `/v1/messages/count_tokens` is not implemented and returns an Anthropic-formatted 404.
 
 ## License
