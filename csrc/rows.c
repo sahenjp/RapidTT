@@ -315,16 +315,25 @@ int rapid_activation(const float *x, int rows, int groups, int k, int height,
     for (int g = 0; g < groups; ++g) {
         for (int i = 0; i < k; i += 32) {
             uint16_t *tile = out + (size_t)(g * k + i) * (size_t)height;
-            for (int r = 0; r < rows; ++r) {
-                const float *src = x + (size_t)(r * groups + g) * (size_t)k + i;
-                uint16_t *line = tile + (r / 16) * 512 + (r % 16) * 16;
-                const int rem = height - (r / 16) * 16;
-                const int h = rem < 16 ? rem : 16;
-                const int right = (r % 16 >= 2 * h - 16) ? (h < (16 - h) ? h : (16 - h)) : 16;
-                for (int f = 0; f < 2; ++f) {
-                    const float *p = src + 16 * f;
-                    store_bf16_16(_mm256_loadu_ps(p), _mm256_loadu_ps(p + 8),
-                                  line + f * right * 16);
+            if (height == 32 || height == 16) {
+                const float *src_base = x + (size_t)g * (size_t)k + i;
+                const size_t row_stride = (size_t)groups * (size_t)k;
+                for (int r = 0; r < rows; ++r) {
+                    const float *src = src_base + (size_t)r * row_stride;
+                    uint16_t *line = tile + (r >> 4) * 512 + (r & 15) * 16;
+                    store_bf16_16(_mm256_loadu_ps(src), _mm256_loadu_ps(src + 8), line);
+                    store_bf16_16(_mm256_loadu_ps(src + 16), _mm256_loadu_ps(src + 24), line + 256);
+                }
+            } else {
+                for (int r = 0; r < rows; ++r) {
+                    const float *src = x + (size_t)(r * groups + g) * (size_t)k + i;
+                    uint16_t *line = tile + (r / 16) * 512 + (r % 16) * 16;
+                    const int rem = height - (r / 16) * 16;
+                    const int h = rem < 16 ? rem : 16;
+                    const int right = (r % 16 >= 2 * h - 16) ? (h < (16 - h) ? h : (16 - h)) : 16;
+                    store_bf16_16(_mm256_loadu_ps(src), _mm256_loadu_ps(src + 8), line);
+                    store_bf16_16(_mm256_loadu_ps(src + 16), _mm256_loadu_ps(src + 24),
+                                  line + right * 16);
                 }
             }
             for (int r = rows; r < height; ++r) {

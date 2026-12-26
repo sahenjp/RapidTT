@@ -199,26 +199,56 @@ int rapid_nn_mxfp4(const uint8_t *codes, const uint8_t *exponents,
         return -1;
     }
     // Maps release E2M1 codes to local representation without negative zero.
-    const __m128i here = _mm_setr_epi8(0, 13, 1, 7, 2, 3, 4, 6,
-                                       0, 5, 9, 15, 10, 11, 12, 14);
-    const uint64_t low = 0x0f0f0f0f0f0f0f0fu;
+    const __m256i here256 = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 13, 1, 7, 2, 3, 4, 6, 0, 5, 9, 15, 10, 11, 12, 14));
+    const __m256i mask0f = _mm256_set1_epi8(0x0f);
     const int64_t across = outputs / TILE_SIDE;
+    const int64_t code_stride = inputs / 2;
+    const int64_t exp_stride = inputs / TILE_SIDE;
     int bad = 0;
-    #pragma omp parallel for schedule(static) reduction(+:bad)
-    for (int64_t i = 0; i < inputs / TILE_SIDE; ++i) {
+    #pragma omp parallel for schedule(static) reduction(|:bad)
+    for (int64_t i = 0; i < exp_stride; ++i) {
         for (int64_t j = 0; j < across; ++j) {
             uint8_t *tile = out + (i * across + j) * 576;
-            for (int64_t line = 0; line < 64; ++line) {
-                const int64_t output = j * TILE_SIDE + line / 32 * 16 + line % 16;
-                uint64_t c;
-                memcpy(&c, codes + (output * inputs + i * TILE_SIDE + line / 16 % 2 * TILE_GROUP) / 2, 8);
-                const __m128i x = _mm_shuffle_epi8(
-                    here, _mm_set_epi64x((long long)((c >> 4) & low), (long long)(c & low)));
-                c = ((uint64_t)_mm_extract_epi64(x, 1) << 4) | (uint64_t)_mm_cvtsi128_si64(x);
-                memcpy(tile + 64 + line * 8, &c, 8);
-                const int e = exponents[output * inputs / TILE_SIDE + i] + 2;
-                bad += (c != 0 && e > 254);
-                tile[line] = c ? (uint8_t)e : 0;
+            // Process 2 outputs x both input halves (4 lines) per 256-bit shuffle.
+            for (int64_t out_half = 0; out_half < 2; ++out_half) {
+                const int64_t out_base = j * TILE_SIDE + out_half * 16;
+                const uint8_t *cp = codes + out_base * code_stride + i * 16;
+                const uint8_t *ep = exponents + out_base * exp_stride + i;
+                for (int64_t r = 0; r < 16; r += 2) {
+                    const __m128i row0 = _mm_loadu_si128((const __m128i *)cp);
+                    const __m128i row1 =
+                        _mm_loadu_si128((const __m128i *)(cp + code_stride));
+                    cp += 2 * code_stride;
+                    const __m256i raw = _mm256_set_m128i(
+                        _mm_unpackhi_epi64(row0, row1),
+                        _mm_unpacklo_epi64(row0, row1));
+                    const __m256i lo = _mm256_shuffle_epi8(
+                        here256, _mm256_and_si256(raw, mask0f));
+                    const __m256i hi = _mm256_shuffle_epi8(
+                        here256,
+                        _mm256_and_si256(_mm256_srli_epi16(raw, 4), mask0f));
+                    const __m256i packed =
+                        _mm256_or_si256(lo, _mm256_slli_epi16(hi, 4));
+                    const __m128i pa = _mm256_castsi256_si128(packed);
+                    const __m128i pb = _mm256_extracti128_si256(packed, 1);
+                    const int64_t line_a = out_half * 32 + r;
+                    _mm_storeu_si128((__m128i *)(tile + 64 + line_a * 8), pa);
+                    _mm_storeu_si128((__m128i *)(tile + 64 + (line_a + 16) * 8), pb);
+                    const uint64_t a0 = (uint64_t)_mm_cvtsi128_si64(pa);
+                    const uint64_t a1 = (uint64_t)_mm_extract_epi64(pa, 1);
+                    const uint64_t b0 = (uint64_t)_mm_cvtsi128_si64(pb);
+                    const uint64_t b1 = (uint64_t)_mm_extract_epi64(pb, 1);
+                    const int e0 = (int)ep[0] + 2;
+                    const int e1 = (int)ep[exp_stride] + 2;
+                    ep += 2 * exp_stride;
+                    bad |= ((e0 > 254) & ((a0 | b0) != 0)) |
+                           ((e1 > 254) & ((a1 | b1) != 0));
+                    tile[line_a] = a0 ? (uint8_t)e0 : 0;
+                    tile[line_a + 1] = a1 ? (uint8_t)e1 : 0;
+                    tile[line_a + 16] = b0 ? (uint8_t)e0 : 0;
+                    tile[line_a + 17] = b1 ? (uint8_t)e1 : 0;
+                }
             }
         }
     }

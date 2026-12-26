@@ -45,7 +45,8 @@ void rapid_asm_f16_to_f32_row(const uint16_t *src, float *dst, int width);
 void rapid_asm_f32_to_bf16_rne(const float *src, uint16_t *dst, int count);
 
 // Unpacks and transposes one 1792-byte TB1920 trit packet into 1920 bytes.
-void rapid_asm_tb1920_packet(const uint8_t *packet, uint8_t *out);
+// Returns 1 if any of the first 1536 trit bytes is >= 243, 0 otherwise.
+int rapid_asm_tb1920_packet(const uint8_t *packet, uint8_t *out);
 
 #ifdef __cplusplus
 }

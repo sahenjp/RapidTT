@@ -96,18 +96,31 @@ rapid_asm_top6_row:
         .p2align 4
 rapid_asm_sum_sq_20480:
         .cfi_startproc
-        vxorps  %xmm0, %xmm0, %xmm0
+        vxorps  %ymm0, %ymm0, %ymm0
+        vxorps  %ymm1, %ymm1, %ymm1
+        vxorps  %ymm2, %ymm2, %ymm2
+        vxorps  %ymm3, %ymm3, %ymm3
         xorl    %eax, %eax
-1:      vmovups (%rdi,%rax), %ymm1
-        vfmadd231ps %ymm1, %ymm1, %ymm0
-        addq    $32, %rax
+1:      vmovups (%rdi,%rax), %ymm4
+        vmovups 32(%rdi,%rax), %ymm5
+        vmovups 64(%rdi,%rax), %ymm6
+        vmovups 96(%rdi,%rax), %ymm7
+        vfmadd231ps %ymm4, %ymm4, %ymm0
+        vfmadd231ps %ymm5, %ymm5, %ymm1
+        vfmadd231ps %ymm6, %ymm6, %ymm2
+        vfmadd231ps %ymm7, %ymm7, %ymm3
+        addq    $128, %rax
         cmpq    $81920, %rax
         jb      1b
-        vmovups %ymm0, -32(%rsp)
-        vxorps  %xmm0, %xmm0, %xmm0
-        .irp    k,0,1,2,3,4,5,6,7
-        vaddss  -32+4*\k(%rsp), %xmm0, %xmm0
-        .endr
+        vaddps  %ymm1, %ymm0, %ymm0
+        vaddps  %ymm3, %ymm2, %ymm2
+        vaddps  %ymm2, %ymm0, %ymm0
+        vextractf128 $1, %ymm0, %xmm1
+        vaddps  %xmm1, %xmm0, %xmm0
+        vmovhlps %xmm0, %xmm0, %xmm1
+        vaddps  %xmm1, %xmm0, %xmm0
+        vmovshdup %xmm0, %xmm1
+        vaddss  %xmm1, %xmm0, %xmm0
         vzeroupper
         ret
         .cfi_endproc

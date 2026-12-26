@@ -46,29 +46,23 @@ rapid_asm_rotate_heads:
         jz      9f
         testq   %r9, %r9
         jz      9f
-        pushq   %rbp
-        .cfi_def_cfa_offset 16
-        .cfi_offset %rbp, -16
-        movq    %rsp, %rbp
-        .cfi_def_cfa_register %rbp
+        movq    %rsp, %r11
+        .cfi_def_cfa_register %r11
         andq    $-32, %rsp
-        subq    $64, %rsp               // 2 spilled pre-permuted cs vectors (32B aligned)
         // ymm8..ymm15: [c0 s0 c1 s1 | c2 s2 c3 s3] per group of 4 pairs.
-        .macro  LOADCS i, dst
-        vmovups 16*\i(%r8), %xmm0
-        vmovups 16*\i(%r9), %xmm1
-        vunpcklps %xmm1, %xmm0, %xmm2
-        vunpckhps %xmm1, %xmm0, %xmm3
-        vinsertf128 $1, %xmm3, %ymm2, %ymm\dst
+        // Swapped cs[0..5] live in ymm2..7; cs[6..7] spill to the 128B red zone.
+        .macro  LOADCS_PAIR p, d0, d1
+        vmovups 32*\p(%r8), %ymm0
+        vmovups 32*\p(%r9), %ymm1
+        vunpcklps %ymm1, %ymm0, %ymm2
+        vunpckhps %ymm1, %ymm0, %ymm3
+        vperm2f128 $0x20, %ymm3, %ymm2, %ymm\d0
+        vperm2f128 $0x31, %ymm3, %ymm2, %ymm\d1
         .endm
-        LOADCS  0, 8
-        LOADCS  1, 9
-        LOADCS  2, 10
-        LOADCS  3, 11
-        LOADCS  4, 12
-        LOADCS  5, 13
-        LOADCS  6, 14
-        LOADCS  7, 15
+        LOADCS_PAIR 0, 8, 9
+        LOADCS_PAIR 1, 10, 11
+        LOADCS_PAIR 2, 12, 13
+        LOADCS_PAIR 3, 14, 15
         vpermilps $0xb1, %ymm8, %ymm2
         vpermilps $0xb1, %ymm9, %ymm3
         vpermilps $0xb1, %ymm10, %ymm4
@@ -76,13 +70,15 @@ rapid_asm_rotate_heads:
         vpermilps $0xb1, %ymm12, %ymm6
         vpermilps $0xb1, %ymm13, %ymm7
         vpermilps $0xb1, %ymm14, %ymm0
-        vmovaps %ymm0, (%rsp)
+        vmovaps %ymm0, -32(%rsp)
         vpermilps $0xb1, %ymm15, %ymm0
-        vmovaps %ymm0, 32(%rsp)
+        vmovaps %ymm0, -64(%rsp)
         salq    $2, %rsi                // stride in bytes
+        movl    %edx, %edx
+        shlq    $11, %rdx               // rows * 2048 bytes
         leaq    1920(%rcx), %rcx        // tail+128B of first head: +448 floats + 128B
 1:      movq    %rcx, %rax
-        movl    %edx, %r10d
+        leaq    (%rcx,%rdx), %r10
         .p2align 4
 2:
         vmovups -128(%rax), %ymm0
@@ -92,20 +88,17 @@ rapid_asm_rotate_heads:
         ROTATE_REG_LOAD -32, 11, 5, 0
         ROTATE_REG_LOAD 0, 12, 6, 32
         ROTATE_REG_LOAD 32, 13, 7, 64
-        ROTATE_MEM_LOAD 64, 14, 0, 96
-        ROTATE_MEM_LOAD 96, 15, 32, 128
+        ROTATE_MEM_LOAD 64, 14, -32, 96
+        ROTATE_MEM_LOAD 96, 15, -64, 128
         addq    $2048, %rax             // 512 floats per head
-        decl    %r10d
-        jnz     2b
+        cmpq    %r10, %rax
+        jne     2b
         addq    %rsi, %rcx
         decl    %edi
         jnz     1b
         vzeroupper
-        movq    %rbp, %rsp
-        .cfi_def_cfa %rsp, 16
-        popq    %rbp
-        .cfi_def_cfa_offset 8
-        .cfi_restore %rbp
+        movq    %r11, %rsp
+        .cfi_def_cfa_register %rsp
         xorl    %eax, %eax
         ret
 9:      movl    $-1, %eax
@@ -119,7 +112,6 @@ rapid_asm_rotate_heads:
         .p2align 4
 .Lwire_\n:
         xorl    %eax, %eax
-        xorl    %edi, %edi
         .p2align 4
 1:
         .if \n == 1
@@ -157,9 +149,9 @@ rapid_asm_rotate_heads:
         vorps   %ymm7, %ymm8, %ymm8
         vcvtps2ph $8, %ymm0, %xmm1
         vcvtps2ph $8, %ymm2, %xmm7
-        vmovdqu %xmm1, (%rcx,%rdi)
-        vmovdqu %xmm7, 16(%rcx,%rdi)
-        addq    $32, %rdi
+        vmovdqu %xmm1, (%rcx)
+        vmovdqu %xmm7, 16(%rcx)
+        addq    $32, %rcx
         addq    $64, %rax
         cmpq    $20480, %rax
         jb      1b
@@ -259,9 +251,8 @@ rapid_asm_combine_row:
         vcmpps  $0x15, %ymm5, %ymm1, %ymm1
         vorps   %ymm1, %ymm3, %ymm3
         vcvtps2ph $8, %ymm0, %xmm1
-        movq    %rax, %r9
-        shrq    $1, %r9
-        vmovdqu %xmm1, (%rcx,%r9)
+        vmovdqu %xmm1, (%rcx)
+        addq    $16, %rcx
         addq    $32, %rax
         cmpq    $20480, %rax
         jb      1b
@@ -343,48 +334,54 @@ rapid_asm_combine_row:
         .p2align 4
 rapid_asm_residual_row:
         .cfi_startproc
-        subq    $640, %rsp              // 16 c and 4 post broadcasts
-        .cfi_adjust_cfa_offset 640
-        .irp    i,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-        vbroadcastss 4*\i(%rsi), %ymm0
-        vmovups %ymm0, 32*\i(%rsp)
-        .endr
-        .irp    i,0,1,2,3
-        vbroadcastss 4*\i(%rdx), %ymm0
-        vmovups %ymm0, 512+32*\i(%rsp)
-        .endr
         vpcmpeqd %ymm8, %ymm8, %ymm8
         vpsrld  $1, %ymm8, %ymm8        // abs mask
         vbroadcastss .Linf(%rip), %ymm9
-        vxorps  %xmm7, %xmm7, %xmm7     // bad lanes
+        vbroadcastss (%rdx), %ymm12     // post[0]
+        vbroadcastss 4(%rdx), %ymm13    // post[1]
+        vbroadcastss 8(%rdx), %ymm14    // post[2]
+        vbroadcastss 12(%rdx), %ymm15   // post[3]
+        vxorps  %xmm7, %xmm7, %xmm7     // bad0
+        vxorps  %xmm11, %xmm11, %xmm11  // bad1
         xorl    %eax, %eax
+        .p2align 4
 1:      vmovups (%rdi,%rax), %ymm0
         vmovups 20480(%rdi,%rax), %ymm1
         vmovups 40960(%rdi,%rax), %ymm2
         vmovups 61440(%rdi,%rax), %ymm3
         vmovups (%rcx,%rax), %ymm4
-        .irp    t,0,1,2,3
-        vmulps  32*\t(%rsp), %ymm0, %ymm5
-        vfmadd231ps 128+32*\t(%rsp), %ymm1, %ymm5
-        vfmadd231ps 256+32*\t(%rsp), %ymm2, %ymm5
-        vfmadd231ps 384+32*\t(%rsp), %ymm3, %ymm5
-        vmulps  512+32*\t(%rsp), %ymm4, %ymm6
-        vaddps  %ymm6, %ymm5, %ymm5
+
+        .macro  RESIDUAL_STREAM t, postreg, badreg
+        vmulps  \postreg, %ymm4, %ymm10
+        vbroadcastss 4*\t(%rsi), %ymm5
+        vmulps  %ymm5, %ymm0, %ymm5
+        vbroadcastss 16+4*\t(%rsi), %ymm6
+        vfmadd231ps %ymm6, %ymm1, %ymm5
+        vbroadcastss 32+4*\t(%rsi), %ymm6
+        vfmadd231ps %ymm6, %ymm2, %ymm5
+        vbroadcastss 48+4*\t(%rsi), %ymm6
+        vfmadd231ps %ymm6, %ymm3, %ymm5
+        vaddps  %ymm10, %ymm5, %ymm5
         vandps  %ymm8, %ymm5, %ymm6
-        vcmpps  $0x15, %ymm9, %ymm6, %ymm6      // _CMP_NLT_UQ
-        vorps   %ymm6, %ymm7, %ymm7
         vmovups %ymm5, 20480*\t(%rdi,%rax)
-        .endr
+        vcmpps  $0x15, %ymm9, %ymm6, %ymm6      // _CMP_NLT_UQ
+        vorps   %ymm6, \badreg, \badreg
+        .endm
+
+        RESIDUAL_STREAM 0, %ymm12, %ymm7
+        RESIDUAL_STREAM 1, %ymm13, %ymm11
+        RESIDUAL_STREAM 2, %ymm14, %ymm7
+        RESIDUAL_STREAM 3, %ymm15, %ymm11
+
         addq    $32, %rax
         cmpq    $20480, %rax
         jb      1b
+        vorps   %ymm11, %ymm7, %ymm7
         xorl    %eax, %eax
         vmovmskps %ymm7, %ecx
         testl   %ecx, %ecx
         setnz   %al
         vzeroupper
-        addq    $640, %rsp
-        .cfi_adjust_cfa_offset -640
         ret
         .cfi_endproc
         .size   rapid_asm_residual_row, .-rapid_asm_residual_row

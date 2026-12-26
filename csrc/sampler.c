@@ -18,7 +18,7 @@
 #include <string.h>
 
 __m256 _ZGVdN8v_expf(__m256);  // libmvec
-__m256d _ZGVdN4v_exp(__m256d);
+__m256d _ZGVdN4v_exp(__m256d) __attribute__((const));
 
 enum { MOST = 1 << 18, BINS = 8192, SMALL = 512, BLOCK = 64, LANES = 6 };
 _Static_assert(MOST % BLOCK == 0, "a row is a number of blocks");
@@ -219,6 +219,78 @@ static double edited(const float *raw, const RapidEdit *e,
     return v;
 }
 
+// Kept out-of-line so the 4-way accumulators fit in YMM registers without spills.
+__attribute__((noinline)) static int peak_dense(const float *raw, int V,
+                                                float *raw_max) {
+    const __m256 neg_inf = _mm256_set1_ps(-INFINITY);
+    const __m256i magnitude = _mm256_set1_epi32(0x7fffffff);
+    const __m256i step32 = _mm256_set1_epi32(32);
+    __m256 high0 = neg_inf, high1 = neg_inf, high2 = neg_inf, high3 = neg_inf;
+    __m256i arg0 = _mm256_setzero_si256(), arg1 = arg0, arg2 = arg0, arg3 = arg0;
+    __m256i inv = _mm256_setzero_si256(), idx = inv;
+    // V is always a multiple of BLOCK (64), hence a multiple of 32.
+    for (int i = 0; i < V; i += 32) {
+        __m256 v = _mm256_loadu_ps(raw + i);
+        inv = _mm256_max_epi32(
+            inv, _mm256_and_si256(_mm256_castps_si256(v), magnitude));
+        arg0 = _mm256_blendv_epi8(
+            arg0, idx, _mm256_castps_si256(_mm256_cmp_ps(v, high0, _CMP_GT_OQ)));
+        high0 = _mm256_max_ps(high0, v);
+
+        v = _mm256_loadu_ps(raw + i + 8);
+        inv = _mm256_max_epi32(
+            inv, _mm256_and_si256(_mm256_castps_si256(v), magnitude));
+        arg1 = _mm256_blendv_epi8(
+            arg1, idx, _mm256_castps_si256(_mm256_cmp_ps(v, high1, _CMP_GT_OQ)));
+        high1 = _mm256_max_ps(high1, v);
+
+        v = _mm256_loadu_ps(raw + i + 16);
+        inv = _mm256_max_epi32(
+            inv, _mm256_and_si256(_mm256_castps_si256(v), magnitude));
+        arg2 = _mm256_blendv_epi8(
+            arg2, idx, _mm256_castps_si256(_mm256_cmp_ps(v, high2, _CMP_GT_OQ)));
+        high2 = _mm256_max_ps(high2, v);
+
+        v = _mm256_loadu_ps(raw + i + 24);
+        inv = _mm256_max_epi32(
+            inv, _mm256_and_si256(_mm256_castps_si256(v), magnitude));
+        arg3 = _mm256_blendv_epi8(
+            arg3, idx, _mm256_castps_si256(_mm256_cmp_ps(v, high3, _CMP_GT_OQ)));
+        high3 = _mm256_max_ps(high3, v);
+
+        idx = _mm256_add_epi32(idx, step32);
+    }
+    if (_mm256_movemask_epi8(
+            _mm256_cmpgt_epi32(inv, _mm256_set1_epi32(0x7f7fffff))))
+        return -1;
+    // Compare all 32 (value, id) candidates so cross-lane ties keep the smallest ID.
+    float val[4][8];
+    int lane[4][8];
+    _mm256_storeu_ps(val[0], high0);
+    _mm256_storeu_ps(val[1], high1);
+    _mm256_storeu_ps(val[2], high2);
+    _mm256_storeu_ps(val[3], high3);
+    _mm256_storeu_si256((__m256i *)lane[0], arg0);
+    _mm256_storeu_si256((__m256i *)lane[1], arg1);
+    _mm256_storeu_si256((__m256i *)lane[2], arg2);
+    _mm256_storeu_si256((__m256i *)lane[3], arg3);
+    float best_val = val[0][0];
+    int best = lane[0][0];
+    for (int k = 0; k < 4; ++k) {
+        const int off = k * 8;
+        for (int j = 0; j < 8; ++j) {
+            const float v = val[k][j];
+            const int id = lane[k][j] + off + j;
+            if (v > best_val || (v == best_val && id < best)) {
+                best_val = v;
+                best = id;
+            }
+        }
+    }
+    *raw_max = best_val;
+    return isfinite(best_val) ? best : -2;
+}
+
 // Streams the raw words exactly once, and applies edits only to the vectors that
 // have some. Each SIMD lane keeps its first maximum.
 // count of an edit: -2 mask, -1 bias only, 0 prompt, >0 of the output.
@@ -226,28 +298,26 @@ static double edited(const float *raw, const RapidEdit *e,
 __attribute__((always_inline)) static inline int peak(
     const bool sparse, const float *raw, const RapidEdit *edit, int left,
     const RapidOptions *opt, float *raw_max) {
+    if (!sparse) return peak_dense(raw, opt->vocab, raw_max);
+    const __m256i magnitude = _mm256_set1_epi32(0x7fffffff);
     float *const edited_row = work->x;
-    const float *x = sparse ? edited_row : raw;
     __m256 high = _mm256_set1_ps(-INFINITY), original = high;
     __m256i arg = _mm256_setzero_si256(), invalid = arg;
-    const __m256i magnitude = _mm256_set1_epi32(0x7fffffff);
     for (int i = 0; i < opt->vocab; i += 8) {
         __m256 v = _mm256_loadu_ps(raw + i);
         invalid = _mm256_max_epi32(
             invalid, _mm256_and_si256(_mm256_castps_si256(v), magnitude));
-        if (sparse) {
-            original = _mm256_max_ps(original, v);
-            _mm256_store_ps(edited_row + i, v);
-            if (left && edit->id < i + 8) {
-                do {
-                    edited_row[edit->id] =
-                        edit->count == -2 ? -INFINITY
-                                          : (float)edited(raw, edit, opt);
-                    ++edit;
-                    --left;
-                } while (left && edit->id < i + 8);
-                v = _mm256_load_ps(edited_row + i);
-            }
+        original = _mm256_max_ps(original, v);
+        _mm256_store_ps(edited_row + i, v);
+        if (left && edit->id < i + 8) {
+            do {
+                edited_row[edit->id] =
+                    edit->count == -2 ? -INFINITY
+                                      : (float)edited(raw, edit, opt);
+                ++edit;
+                --left;
+            } while (left && edit->id < i + 8);
+            v = _mm256_load_ps(edited_row + i);
         }
         const __m256 gt = _mm256_cmp_ps(v, high, _CMP_GT_OQ);
         arg = _mm256_blendv_epi8(arg, _mm256_set1_epi32(i),
@@ -260,13 +330,13 @@ __attribute__((always_inline)) static inline int peak(
     int lane[8], best = 0;
     float raw_high[8];
     _mm256_storeu_si256((__m256i *)lane, arg);
-    _mm256_storeu_ps(raw_high, sparse ? original : high);
+    _mm256_storeu_ps(raw_high, original);
     *raw_max = raw_high[0];
     for (int j = 1; j < 8; ++j)
         if (*raw_max < raw_high[j]) *raw_max = raw_high[j];
     for (int j = 0; j < 8; ++j)
-        if (before(x, lane[j] + j, best)) best = lane[j] + j;
-    return isfinite(x[best]) ? best : -2;
+        if (before(edited_row, lane[j] + j, best)) best = lane[j] + j;
+    return isfinite(edited_row[best]) ? best : -2;
 }
 
 // Finds the first k in order, with a bounded heap and a SIMD cutoff. A later ID
@@ -419,14 +489,46 @@ static void ordered_top(int V, const float *x, int k) {
 }
 
 static double raw_normalizer(int V, const float *x, float mx) {
-    // exp(-746) rounds to zero even in double.
+    // exp(-746) rounds to zero even in double; preserve lane addition order.
     const __m256d top = _mm256_set1_pd(mx), least = _mm256_set1_pd(-746);
     __m256d acc = _mm256_setzero_pd();
-    for (int i = 0; i < V; i += 4) {
-        const __m256d d = _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + i)), top);
-        const __m256d valid = _mm256_cmp_pd(d, least, _CMP_GT_OQ);
-        const __m256d e = _ZGVdN4v_exp(_mm256_and_pd(d, valid));
-        acc = _mm256_add_pd(acc, _mm256_and_pd(valid, e));
+    // V is always a multiple of BLOCK (64), hence a multiple of 16.
+    for (int i = 0; i < V; i += 16) {
+        const __m256d d0 =
+            _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + i)), top);
+        const __m256d d1 =
+            _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + i + 4)), top);
+        const __m256d d2 =
+            _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + i + 8)), top);
+        const __m256d d3 =
+            _mm256_sub_pd(_mm256_cvtps_pd(_mm_loadu_ps(x + i + 12)), top);
+        const __m256d v0 = _mm256_cmp_pd(d0, least, _CMP_GT_OQ);
+        const __m256d v1 = _mm256_cmp_pd(d1, least, _CMP_GT_OQ);
+        const __m256d v2 = _mm256_cmp_pd(d2, least, _CMP_GT_OQ);
+        const __m256d v3 = _mm256_cmp_pd(d3, least, _CMP_GT_OQ);
+        const int m0 = _mm256_movemask_pd(v0);
+        const int m1 = _mm256_movemask_pd(v1);
+        const int m2 = _mm256_movemask_pd(v2);
+        const int m3 = _mm256_movemask_pd(v3);
+        if (__builtin_expect((m0 & m1 & m2 & m3) == 0xf, 1)) {
+            acc = _mm256_add_pd(acc, _ZGVdN4v_exp(d0));
+            acc = _mm256_add_pd(acc, _ZGVdN4v_exp(d1));
+            acc = _mm256_add_pd(acc, _ZGVdN4v_exp(d2));
+            acc = _mm256_add_pd(acc, _ZGVdN4v_exp(d3));
+        } else {
+            if (m0)
+                acc = _mm256_add_pd(
+                    acc, _mm256_and_pd(v0, _ZGVdN4v_exp(_mm256_and_pd(d0, v0))));
+            if (m1)
+                acc = _mm256_add_pd(
+                    acc, _mm256_and_pd(v1, _ZGVdN4v_exp(_mm256_and_pd(d1, v1))));
+            if (m2)
+                acc = _mm256_add_pd(
+                    acc, _mm256_and_pd(v2, _ZGVdN4v_exp(_mm256_and_pd(d2, v2))));
+            if (m3)
+                acc = _mm256_add_pd(
+                    acc, _mm256_and_pd(v3, _ZGVdN4v_exp(_mm256_and_pd(d3, v3))));
+        }
     }
     double lane[4], sum = 0;
     _mm256_storeu_pd(lane, acc);
@@ -539,10 +641,19 @@ static int draw_listed(Draw *d, int n, double mass, double p) {
 static bool uniform(int V, const float *x, float mx) {
     if (x[0] != mx || x[V - 1] != mx) return false;
     const __m256 top = _mm256_set1_ps(mx);
-    for (int i = 0; i < V; i += 8)
+    // V is always a multiple of BLOCK (64), hence a multiple of 32.
+    for (int i = 0; i < V; i += 32) {
+        const __m256 n0 = _mm256_cmp_ps(_mm256_loadu_ps(x + i), top, _CMP_NEQ_OQ);
+        const __m256 n1 =
+            _mm256_cmp_ps(_mm256_loadu_ps(x + i + 8), top, _CMP_NEQ_OQ);
+        const __m256 n2 =
+            _mm256_cmp_ps(_mm256_loadu_ps(x + i + 16), top, _CMP_NEQ_OQ);
+        const __m256 n3 =
+            _mm256_cmp_ps(_mm256_loadu_ps(x + i + 24), top, _CMP_NEQ_OQ);
         if (_mm256_movemask_ps(
-                _mm256_cmp_ps(_mm256_loadu_ps(x + i), top, _CMP_NEQ_OQ)))
+                _mm256_or_ps(_mm256_or_ps(n0, n1), _mm256_or_ps(n2, n3))))
             return false;
+    }
     return true;
 }
 
@@ -739,7 +850,8 @@ int rapid_sample_row(const float *raw, const RapidEdit *edits, int n,
     if (!greedy && draft >= 0 && !next) return -1;
     for (int i = 0; i < n; ++i)
         if (edits[i].id < 0 || edits[i].id >= V) return -1;
-    if (!work_here()) return -ENOMEM;
+    // Unedited greedy draws with n_top <= 0 never touch thread-local scratch.
+    if ((n || !greedy || opt.n_top > 0) && !work_here()) return -ENOMEM;
     const float *x = n ? work->x : raw;
     float raw_max;
     int id = n ? peak(true, raw, edits, n, &opt, &raw_max)

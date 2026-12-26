@@ -92,7 +92,8 @@
         vmovdqu %ymm10, O+\signs*128+\at(%rsp)
         .endm
 
-// void rapid_asm_tb1920_packet(const uint8_t *packet, uint8_t *out)
+// int rapid_asm_tb1920_packet(const uint8_t *packet, uint8_t *out)
+// Returns 1 if any of the first 1536 trit bytes is >= 243, 0 otherwise.
         .globl  rapid_asm_tb1920_packet
         .hidden rapid_asm_tb1920_packet
         .type   rapid_asm_tb1920_packet, @function
@@ -110,12 +111,16 @@ rapid_asm_tb1920_packet:
         orq     $0, (%rsp)
         subq    $(FRAME - 4096), %rsp
 
-        // Deinterleave 7 blocks of 64 words into even and odd vectors.
+        // Deinterleave first 6 blocks (1536 bytes) while tracking max trit byte.
+        vpxor   %xmm14, %xmm14, %xmm14
+        vpxor   %xmm15, %xmm15, %xmm15
         leaq    P(%rsp), %rdx
-        movl    $7, %ecx
+        movl    $6, %ecx
 1:
         vmovups 0(%rdi), %ymm0
         vmovups 32(%rdi), %ymm1
+        vpmaxub %ymm0, %ymm14, %ymm14
+        vpmaxub %ymm1, %ymm15, %ymm15
         vshufps $0x88, %ymm1, %ymm0, %ymm2
         vshufps $0xdd, %ymm1, %ymm0, %ymm3
         vpermq  $0xd8, %ymm2, %ymm2
@@ -124,6 +129,8 @@ rapid_asm_tb1920_packet:
         vmovdqu %ymm3, 128(%rdx)
         vmovups 64(%rdi), %ymm0
         vmovups 96(%rdi), %ymm1
+        vpmaxub %ymm0, %ymm14, %ymm14
+        vpmaxub %ymm1, %ymm15, %ymm15
         vshufps $0x88, %ymm1, %ymm0, %ymm2
         vshufps $0xdd, %ymm1, %ymm0, %ymm3
         vpermq  $0xd8, %ymm2, %ymm2
@@ -132,6 +139,8 @@ rapid_asm_tb1920_packet:
         vmovdqu %ymm3, 160(%rdx)
         vmovups 128(%rdi), %ymm0
         vmovups 160(%rdi), %ymm1
+        vpmaxub %ymm0, %ymm14, %ymm14
+        vpmaxub %ymm1, %ymm15, %ymm15
         vshufps $0x88, %ymm1, %ymm0, %ymm2
         vshufps $0xdd, %ymm1, %ymm0, %ymm3
         vpermq  $0xd8, %ymm2, %ymm2
@@ -140,6 +149,8 @@ rapid_asm_tb1920_packet:
         vmovdqu %ymm3, 192(%rdx)
         vmovups 192(%rdi), %ymm0
         vmovups 224(%rdi), %ymm1
+        vpmaxub %ymm0, %ymm14, %ymm14
+        vpmaxub %ymm1, %ymm15, %ymm15
         vshufps $0x88, %ymm1, %ymm0, %ymm2
         vshufps $0xdd, %ymm1, %ymm0, %ymm3
         vpermq  $0xd8, %ymm2, %ymm2
@@ -150,6 +161,24 @@ rapid_asm_tb1920_packet:
         addq    $256, %rdx
         decl    %ecx
         jnz     1b
+
+        vpmaxub %ymm14, %ymm15, %ymm15
+        vpsubusb .Lk242(%rip), %ymm15, %ymm15
+        xorl    %r8d, %r8d
+        vptest  %ymm15, %ymm15
+        setnz   %r8b
+
+        // Block 6 (bytes 1536..1791): raw mantissa tail and exponents (not 5-trit).
+        .irp    k,0,1,2,3
+        vmovups 64*\k(%rdi), %ymm0
+        vmovups 64*\k+32(%rdi), %ymm1
+        vshufps $0x88, %ymm1, %ymm0, %ymm2
+        vshufps $0xdd, %ymm1, %ymm0, %ymm3
+        vpermq  $0xd8, %ymm2, %ymm2
+        vpermq  $0xd8, %ymm3, %ymm3
+        vmovdqu %ymm2, 32*\k(%rdx)
+        vmovdqu %ymm3, 128+32*\k(%rdx)
+        .endr
 
         vpbroadcastb .Lk81(%rip), %ymm8
         vpbroadcastb .Lk162(%rip), %ymm9
@@ -303,6 +332,7 @@ rapid_asm_tb1920_packet:
         vmovdqu P+1760(%rsp), %ymm0
         vmovdqu %ymm0, 96(%rsi)
         vzeroupper
+        movl    %r8d, %eax
         leave
         .cfi_def_cfa %rsp, 8
         ret
@@ -313,6 +343,8 @@ rapid_asm_tb1920_packet:
         .p2align 5
 .Lhalf:
         .fill   32, 1, 0x7f
+.Lk242:
+        .fill   32, 1, 242
         .p2align 2
 .Llow:
         .long   0x55555555
