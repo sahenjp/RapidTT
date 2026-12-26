@@ -1,8 +1,14 @@
 #include "rapidtt_c.h"
-#include "rapidtt_asm.h"
+#include "internal.h"
 
 #include <immintrin.h>
 #include <string.h>
+
+static inline void store_bf16_16(__m256 lo, __m256 hi, uint16_t *dst) {
+    const __m256i packed = _mm256_permute4x64_epi64(
+        _mm256_packus_epi32(rapid_bf16_rne(lo), rapid_bf16_rne(hi)), 0xd8);
+    _mm256_storeu_si256((__m256i *)dst, packed);
+}
 
 int rapid_gather(const uint16_t *const *pages, int page_count, int count,
                  const int64_t *ids, int rows, int first, int width,
@@ -22,7 +28,17 @@ int rapid_gather(const uint16_t *const *pages, int page_count, int count,
     for (int i = 0; i < rows; ++i) {
         const int row = (int)ids[i];
         const uint16_t *src = pages[row / 256] + (row % 256) * 640 + first;
-        rapid_asm_f16_to_f32_row(src, out + (size_t)i * (size_t)width, width);
+        float *dst = out + (size_t)i * (size_t)width;
+        int j = 0;
+        for (; j + 16 <= width; j += 16) {
+            const __m256 a = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + j)));
+            const __m256 b = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + j + 8)));
+            _mm256_storeu_ps(dst + j, a);
+            _mm256_storeu_ps(dst + j + 8, b);
+        }
+        if (j < width) {
+            _mm256_storeu_ps(dst + j, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(src + j))));
+        }
     }
     return 0;
 }
@@ -204,12 +220,11 @@ int rapid_stream_weights(const char *input, size_t bytes, int n, int k,
             for (int c = 0; c < k; c += 16) {
                 uint16_t *dst = line + (c / 32) * 1024 + ((c % 32) / 16) * 256;
                 if (column_scale) {
-                    _Alignas(32) float scaled[16];
-                    _mm256_store_ps(scaled, _mm256_mul_ps(load_bf16(row, c),
-                                                          _mm256_loadu_ps(column_scale + c)));
-                    _mm256_store_ps(scaled + 8, _mm256_mul_ps(load_bf16(row, c + 8),
-                                                              _mm256_loadu_ps(column_scale + c + 8)));
-                    rapid_asm_f32_to_bf16_rne(scaled, dst, 16);
+                    const __m256 lo = _mm256_mul_ps(load_bf16(row, c),
+                                                    _mm256_loadu_ps(column_scale + c));
+                    const __m256 hi = _mm256_mul_ps(load_bf16(row, c + 8),
+                                                    _mm256_loadu_ps(column_scale + c + 8));
+                    store_bf16_16(lo, hi, dst);
                 } else {
                     memcpy(dst, row + (size_t)c * 2u, 16u * sizeof(uint16_t));
                 }
@@ -307,7 +322,9 @@ int rapid_activation(const float *x, int rows, int groups, int k, int height,
                 const int h = rem < 16 ? rem : 16;
                 const int right = (r % 16 >= 2 * h - 16) ? (h < (16 - h) ? h : (16 - h)) : 16;
                 for (int f = 0; f < 2; ++f) {
-                    rapid_asm_f32_to_bf16_rne(src + 16 * f, line + f * right * 16, 16);
+                    const float *p = src + 16 * f;
+                    store_bf16_16(_mm256_loadu_ps(p), _mm256_loadu_ps(p + 8),
+                                  line + f * right * 16);
                 }
             }
             for (int r = rows; r < height; ++r) {

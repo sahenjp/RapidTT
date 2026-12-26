@@ -24,6 +24,15 @@ const ROOT: NodeId = 0;
 pub fn hash_block(prev_hash: &BlockHash, tokens: &[i32]) -> BlockHash {
     let mut sha = Sha256::new();
     sha.update(prev_hash);
+    #[cfg(target_endian = "little")]
+    {
+        // On little-endian hosts, `i32` memory layout matches little-endian bytes directly.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(tokens.as_ptr().cast::<u8>(), std::mem::size_of_val(tokens))
+        };
+        sha.update(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
     for token in tokens {
         sha.update(token.to_le_bytes());
     }
