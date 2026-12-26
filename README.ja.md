@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-[Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) のフォーク。Python 側のホストランタイムを取り除き、Rust・C11・C++20・x86-64 アセンブリへ置き換えた構成。ビルド・テスト・実行のどれにも Python は要らない。
+Rust・C11・C++20・x86-64 アセンブリで実装したホスト側 LLM 推論ランタイムおよびネイティブ演算ライブラリ（[Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) ベース）。ビルド・テスト・実行のどれにも Python は要らない。
 
 ## 構成
 

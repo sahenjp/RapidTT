@@ -2,7 +2,7 @@
 
 [日本語](README.ja.md)
 
-Fork of [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT) replacing the Python host runtime with Rust, C11, C++20, and x86-64 assembly. No Python is required to build, test, or run this repository.
+Host-side LLM inference runtime and native kernel library written in Rust, C11, C++20, and x86-64 assembly, based on [Drednauts-Engineering/RapidTT](https://github.com/Drednauts-Engineering/RapidTT). No Python is required to build, test, or run this repository.
 
 ## Layout
 
