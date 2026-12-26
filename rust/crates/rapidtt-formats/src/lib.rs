@@ -11,6 +11,8 @@ pub mod models;
 mod pyjson;
 pub mod reply;
 pub mod request;
+pub mod tokenizer;
+pub mod vision;
 
 pub use error::EncodingError;
 pub use models::{
@@ -22,4 +24,15 @@ pub use request::{
     normalize_messages, Block, ChatMessage, ChatRequest, ContentPart, Conversation, ImagePart,
     ImageUrl, Message, MessageContent, Role, ThinkingMode, ToolCall, ToolChoice, ToolDefinition,
     ToolFunction,
+};
+pub use tokenizer::{
+    sha256_file, verify_sha256, BpeVocab, IncrementalDetokenizer, PreTokenizer, TokenMemo,
+    TokenizerError,
+};
+pub use vision::{
+    decode_image, expand_prompt_images, f32_to_bf16, inspect_image_dimensions,
+    pack_f32_to_bf16_patches, pack_rgb_to_bf16_patches, parse_data_uri, plan_image_grid,
+    preprocess_decoded, preprocess_image, resize_opencv_area_f32, resize_rgb, DataUri,
+    DecodedImage, ImageFormat, ImageGeometry, ImageSpec, ImageTokenKind, PreprocessedImage,
+    ResizeMode, VisionError,
 };

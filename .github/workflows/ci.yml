@@ -11,28 +11,46 @@ concurrency:
 
 jobs:
   native:
-    name: C11 / ASM
+    name: Host C11 / x86-64 ASM
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Configure and build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build -j"$(nproc)"
+          cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Release
+          cmake --build build/host -j"$(nproc)"
 
       - name: Check ABI exports and TLS size
         run: |
-          test "$(nm -D --defined-only build/csrc/librapidtt_c.so | grep -c 'rapid_asm_' || true)" -eq 0
-          test "$(nm -D --defined-only build/csrc/librapidtt_c.so | grep -c ' rapid_')" -eq 10
-          tls_hex=$(readelf -lW build/csrc/librapidtt_c.so | awk '$1 == "TLS" { print $6 }')
+          test "$(nm -D --defined-only build/host/csrc/librapidtt_c.so | grep -c 'rapid_asm_' || true)" -eq 0
+          test "$(nm -D --defined-only build/host/csrc/librapidtt_c.so | grep -c ' rapid_')" -eq 54
+          tls_hex=$(readelf -lW build/host/csrc/librapidtt_c.so | awk '$1 == "TLS" { print $6 }')
           if [ -n "$tls_hex" ]; then
             tls_bytes=$((tls_hex))
             test "$tls_bytes" -le 64
           fi
 
       - name: Run CTest suite
-        run: ctest --test-dir build --output-on-failure
+        run: ctest --test-dir build/host --output-on-failure
+
+  device:
+    name: Blackhole RV32IM C11 / Tensix ASM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang and lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld llvm
+
+      - name: Cross-compile HAL and all device kernels
+        run: |
+          make -C device check
+          make -C device -j"$(nproc)"
+          make -C device link-check
+          for r in 0 1 2 3 4; do
+            make -C device RISC=$r -j"$(nproc)"
+          done
 
   rust:
     name: Rust workspace
@@ -61,4 +79,6 @@ jobs:
         run: |
           ./bin/rapidtt --version
           ./bin/rapidtt levels qwen4-35b-a3b
+          ./bin/rapidtt plan qwen4-35b-a3b
+          ./bin/rapidtt plan deepseek-v4.1-flash --cards 4
           ./bin/rapidtt bench --iters 5

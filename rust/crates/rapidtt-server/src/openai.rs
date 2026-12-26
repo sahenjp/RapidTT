@@ -73,7 +73,14 @@ fn normalize(body: &mut Map<String, Value>) -> Result<(), ApiError> {
             Some("disabled") => "chat",
             _ => return Err(ApiError::bad("thinking.type must be enabled or disabled")),
         };
+        let budget = (mode == "thinking")
+            .then(|| thinking.get("budget_tokens").cloned())
+            .flatten()
+            .filter(|v| !v.is_null());
         body.insert("thinking".into(), json!(mode));
+        if let Some(budget) = budget {
+            body.entry("thinking_budget").or_insert(budget);
+        }
     }
     Ok(())
 }

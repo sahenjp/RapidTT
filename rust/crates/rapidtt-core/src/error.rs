@@ -24,6 +24,9 @@ pub enum CoreError {
     #[error("scheduler error: {0}")]
     SchedulerError(String),
 
+    #[error("out of KV pages: {0}")]
+    OutOfPages(String),
+
     #[error("model error: {0}")]
     ModelError(String),
 

@@ -6,6 +6,13 @@ int rapid_rotate(int rows, float *x, const float *c, const float *s) {
     return rapid_asm_rotate_heads(1, 0, rows, x, c, s);
 }
 
+// Q shares a projection with Q_a and KV; skip those columns between tokens.
+int rapid_rotate_batch(int batch, size_t stride, float *x, const float *c,
+                       const float *s) {
+    if (batch < 1 || stride < 64u * 512u || !x || !c || !s) return -1;
+    return rapid_asm_rotate_heads(batch, stride, 64, x, c, s);
+}
+
 // Reduces pre-filtered rows in routing order; wire mode skips empty sums.
 int rapid_combine(int batch, int count, const uint8_t *lengths,
                   const float *src, float *out, uint8_t *wire) {

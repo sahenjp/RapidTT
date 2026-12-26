@@ -31,6 +31,19 @@ float rapid_asm_sum_sq_20480(const float *x);
 // Runs 20-iteration in-register 4x4 Sinkhorn normalization with 1e-6 epsilon.
 void rapid_asm_sinkhorn_4x4(float *p);
 
+// Computes float32 dot product over rank elements (AVX2 + scalar tail).
+float rapid_asm_draft_dot(const float *gate, const float *to, int rank);
+
+// Widens BF16 gates_row to float32 and multiplies elementwise by before_row.
+void rapid_asm_bf16_mul_f32(const uint16_t *gates_row, const float *before_row,
+                            float *dst, int rank);
+
+// Converts width IEEE-754 FP16 values to FP32 using F16C.
+void rapid_asm_f16_to_f32_row(const uint16_t *src, float *dst, int width);
+
+// Converts count FP32 values to BF16 with round-to-nearest-even (AVX2).
+void rapid_asm_f32_to_bf16_rne(const float *src, uint16_t *dst, int count);
+
 // Unpacks and transposes one 1792-byte TB1920 trit packet into 1920 bytes.
 void rapid_asm_tb1920_packet(const uint8_t *packet, uint8_t *out);
 

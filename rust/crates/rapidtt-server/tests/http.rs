@@ -9,7 +9,8 @@ use rapidtt_core::{
 };
 use rapidtt_formats::Piece;
 use rapidtt_server::{
-    build_router, AppState, MockTokenizer, ReasoningField, ServerConfig, TokenDecoder, Tokenizer,
+    build_router, AppState, LoopGuardMode, MockTokenizer, ReasoningField, ServerConfig,
+    TokenDecoder, Tokenizer,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -122,13 +123,22 @@ async fn scripted(reply: &'static str) -> String {
 }
 
 async fn scripted_with(reply: &'static str, cached: usize, finish: FinishReason) -> String {
+    scripted_config(ServerConfig::default(), reply, cached, finish).await
+}
+
+async fn scripted_config(
+    config: ServerConfig,
+    reply: &'static str,
+    cached: usize,
+    finish: FinishReason,
+) -> String {
     let engine = Arc::new(ScriptedEngine {
         inner: MockEngine::new(MODEL).unwrap(),
         reply,
         cached,
         finish,
     });
-    let state = AppState::new(ServerConfig::default(), engine, Arc::new(CharTokenizer)).unwrap();
+    let state = AppState::new(config, engine, Arc::new(CharTokenizer)).unwrap();
     serve(state).await
 }
 
@@ -650,5 +660,108 @@ async fn unknown_message_routes_and_cors() {
     assert!(
         reply.contains(&format!("access-control-allow-headers: {asked}")),
         "{reply}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thinking_budget_and_loop_guard() {
+    let cfg = ServerConfig {
+        thinking_budget: Some("low=3,high=6".into()),
+        ..ServerConfig::default()
+    };
+    let address = scripted_config(
+        cfg,
+        "abcdefghij</think>\n\nfinal answer<|im_end|>",
+        0,
+        FinishReason::Eos,
+    )
+    .await;
+
+    // Default bucket falls back to high (6 reasoning tokens).
+    let (status, reply) = post(
+        &address,
+        "/v1/chat/completions",
+        hello(json!({"max_tokens": 100})),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["choices"][0]["finish_reason"], "length", "{reply}");
+    assert_eq!(
+        reply["choices"][0]["message"]["reasoning_content"],
+        "abcdef"
+    );
+    assert_eq!(reply["usage"]["completion_tokens"], 6);
+
+    // Low reasoning effort selects the 3-token budget bucket.
+    let (status, reply) = post(
+        &address,
+        "/v1/chat/completions",
+        hello(json!({"max_tokens": 100, "reasoning_effort": "low"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["choices"][0]["finish_reason"], "length", "{reply}");
+    assert_eq!(reply["choices"][0]["message"]["reasoning_content"], "abc");
+    assert_eq!(reply["usage"]["completion_tokens"], 3);
+
+    // Replies within the thinking budget complete normally.
+    let short_addr = scripted_config(
+        ServerConfig {
+            thinking_budget: Some("5".into()),
+            ..ServerConfig::default()
+        },
+        "ok</think>\n\nhello<|im_end|>",
+        0,
+        FinishReason::Eos,
+    )
+    .await;
+    let (status, reply) = post(
+        &short_addr,
+        "/v1/chat/completions",
+        hello(json!({"max_tokens": 100})),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["choices"][0]["finish_reason"], "stop", "{reply}");
+    assert_eq!(reply["choices"][0]["message"]["reasoning_content"], "ok");
+    assert_eq!(reply["choices"][0]["message"]["content"], "\n\nhello");
+
+    // Anthropic per-request thinking.budget_tokens enforces its own cap.
+    let (status, reply) = post(
+        &address,
+        "/v1/messages",
+        hello(json!({"max_tokens": 100, "thinking": {"type": "enabled", "budget_tokens": 4}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["stop_reason"], "max_tokens", "{reply}");
+    assert_eq!(reply["content"][0]["thinking"], "abcd");
+    assert_eq!(reply["usage"]["output_tokens"], 4);
+
+    // Loop guard stops a repetitive reasoning stream before max_tokens.
+    let repeat_reply: &'static str =
+        Box::leak(format!("{}</think>done", "abcd".repeat(200)).into_boxed_str());
+    let loop_addr = scripted_config(
+        ServerConfig {
+            loop_guard: LoopGuardMode::Think,
+            ..ServerConfig::default()
+        },
+        repeat_reply,
+        0,
+        FinishReason::Eos,
+    )
+    .await;
+    let (status, reply) = post(
+        &loop_addr,
+        "/v1/chat/completions",
+        hello(json!({"max_tokens": 900})),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["choices"][0]["finish_reason"], "length", "{reply}");
+    let out_tokens = reply["usage"]["completion_tokens"].as_u64().unwrap();
+    assert!(
+        out_tokens < 800,
+        "loop guard should halt before full stream: {out_tokens}"
     );
 }

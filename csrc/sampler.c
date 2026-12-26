@@ -68,8 +68,9 @@ static bool work_here(void) {
     return true;
 }
 
-// Keeps the first argument on a tie or NaN, unlike fmin().
+// These keep the first argument on a tie or NaN, unlike fmin() and fmax().
 static inline double min_double(double a, double b) { return b < a ? b : a; }
+static inline double max_double(double a, double b) { return a < b ? b : a; }
 
 static inline void swap(int *a, int *b) {
     const int t = *a;
@@ -763,6 +764,144 @@ int rapid_sample_row(const float *raw, const RapidEdit *edits, int n,
     }
     if (id >= 0 && opt.n_top >= 0)
         raw_logprobs(V, raw, raw_max, id, opt.n_top, flat, out);
+    return id;
+}
+
+// ---- What the cards tell of a row ----
+// Every core names words, all that are at most e^reach times less likely than the
+// first one of its card, but not more than it has places, and says how much
+// smaller they are than the first one. It says the same of the best one that it
+// had no place for, and what all of its words weigh.
+
+enum { PLACES = 13, ENTRY = 16, MOST_CARDS = 8 };
+
+typedef struct Word {
+    double x, weight;
+    int id;
+} Word;
+
+static double number(uint32_t bits) {
+    float y;
+    memcpy(&y, &bits, sizeof y);
+    return y;
+}
+
+static double cap(double x, const RapidForm *f) {
+    return f->limit > 0 ? f->limit * tanh(f->scale * x / f->limit) : x;
+}
+
+static bool word_before(const Word *a, const Word *b) {
+    return a->x > b->x || (a->x == b->x && a->id < b->id);
+}
+
+static int compare_words(const void *a, const void *b) {
+    return word_before(b, a) - word_before(a, b);
+}
+
+// Sums the first words that together have the part top_p of the mass: `most` is
+// the weight of a word that is not known, at most.
+static double nucleus_mass(const Word *named, int n, double mass, double top_p,
+                           bool whole, bool upper, double most, double high) {
+    const double end = mass * (top_p - 1.e-12);
+    double sum = 0;
+    for (int i = 0; i < n; ++i)
+        if ((sum += named[i].weight) >= end) return sum;
+    return whole ? sum : upper ? min_double(end + most, high) : end;
+}
+
+static int draw_told(const uint32_t *const *told, const RapidForm *f,
+                     const RapidOptions *opts, double u, Word *named) {
+    const bool greedy = opts->temp == 0 || opts->top_k == 1;
+    const double heat = greedy ? 1 : (float)min_double(1 / opts->temp, 1.e6);
+    double best = -INFINITY, known = -INFINITY;
+    double sums[MOST_CARDS], first[MOST_CARDS];
+    int count = 0;
+    for (int c = 0; c < f->cards; ++c) {
+        sums[c] = 0;
+        first[c] = -INFINITY;
+        for (int core = 0; core < f->cores; ++core) {
+            const uint32_t *w = told[c] + ENTRY * core;
+            const int n = w[0] & 0xffff;
+            const double largest = number(w[2]);
+            if (n > PLACES) return -4;
+            sums[c] += number(w[1]);
+            known = max_double(known, cap(largest - number(w[0] & 0xffff0000), f));
+            for (int i = 0; i < n; ++i) {
+                const double x = cap(largest - number(w[3 + i] << 16), f);
+                if (!isfinite(x)) return -1;
+                const int at =
+                    c * f->words + core * f->each * 32 + (int)(w[3 + i] >> 16);
+                const int id = f->order ? 32 * f->order[at / 32] + at % 32 : at;
+                named[count++] = (Word){x, 0, id};
+                first[c] = max_double(first[c], x);
+            }
+        }
+        if (!isfinite(sums[c])) return -1;
+        best = max_double(best, first[c]);
+    }
+    if (!count) return -4;
+    if (greedy) {
+        const Word *top = named;
+        for (int i = 1; i < count; ++i)
+            if (word_before(&named[i], top)) top = &named[i];
+        return top->id;
+    }
+    double all = 0;  // what all words weigh
+    for (int c = 0; c < f->cards; ++c) {
+        if (first[c] == -INFINITY) continue;  // a card without words
+        all = __builtin_fma(sums[c], exp((first[c] - best) * heat), all);
+        // The cards compute with a few digits less.
+        known = max_double(known, first[c] - (f->reach - .01) / heat);
+    }
+    // Only above `known` we have all words. Each other one weighs `most` or less.
+    int above = 0;
+    for (int i = 0; i < count; ++i)
+        if (named[i].x > known) named[above++] = named[i];
+    count = above;
+    qsort(named, (size_t)count, sizeof *named, compare_words);
+    const double most = exp((known - best) * heat);
+    // What the words weigh that top_k and min_p leave: from low to high.
+    double low = 0;
+    int n = 0;
+    for (; n < count && (opts->top_k <= 0 || n < opts->top_k); ++n) {
+        named[n].weight = exp((named[n].x - best) * heat);
+        if (named[n].weight < opts->min_p) break;
+        low += named[n].weight;
+    }
+    // Whether these are all of them.
+    const bool whole = n < count || n == opts->top_k || opts->min_p > most;
+    const bool cut_off = opts->top_k > 0 && opts->top_k < opts->vocab;
+    const double high =
+        whole     ? low
+        : cut_off ? min_double(all, __builtin_fma(opts->top_k - n, most, low))
+                  : all;
+    if (!cut_off && opts->min_p <= 0) low = high;
+    const double least =
+        u * nucleus_mass(named, n, low, opts->top_p, whole, false, most, high);
+    const double largest =
+        u * nucleus_mass(named, n, high, opts->top_p, whole, true, most, high);
+    double sum = 0;
+    for (int i = 0; i < n; ++i) {
+        sum += named[i].weight;
+        if (sum > least) return sum > largest ? named[i].id : -5;
+    }
+    return whole && n ? named[n - 1].id : -5;
+}
+
+/// Finds the word that u draws, as rapid_sample_row() does with top_p < 1.
+/// told: for every card its cores, 16 words each. Returns -5 if this does not say
+/// which one, and it takes the whole row.
+int rapid_sample_told(const uint32_t *const *told, const RapidForm *form,
+                      const RapidOptions *opts, double u) {
+    if (!told || !form || !opts) return -1;
+    if (form->cards < 1 || form->cards > MOST_CARDS || form->cores < 1) return -4;
+    for (int c = 0; c < form->cards; ++c)
+        if (!told[c]) return -1;
+    const size_t most = (size_t)form->cards * (size_t)form->cores * PLACES;
+    Word *named = malloc(most * sizeof *named);
+    if (!named) return -5;
+    const int id = draw_told(told, form, opts, u, named);
+    free(named);
     return id;
 }
 

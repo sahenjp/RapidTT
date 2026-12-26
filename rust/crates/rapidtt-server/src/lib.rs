@@ -14,7 +14,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::Stream;
-use rapidtt_core::InferenceEngine;
+use rapidtt_core::{parse_budgets, GuardConfig, InferenceEngine};
 use rapidtt_formats::{ChatFormat, ModelFamily};
 use serde_json::{json, Value};
 use tower_http::cors::{AllowHeaders, AllowOrigin, Any, CorsLayer};
@@ -27,6 +27,7 @@ mod openai;
 mod tokenizer;
 
 pub use error::ApiError;
+pub use rapidtt_core::LoopGuardMode;
 pub use rapidtt_formats::ThinkingMode;
 pub use tokenizer::{MockTokenizer, TokenDecoder, Tokenizer};
 
@@ -60,6 +61,10 @@ pub struct ServerConfig {
     /// SSE keep-alive interval; 0 disables it.
     pub heartbeat_secs: u64,
     pub force_include_usage: bool,
+    /// Thinking-token cap (`N` or `low=N,high=N,max=N,default=N`); `None` disables.
+    pub thinking_budget: Option<String>,
+    /// Repetition-loop guard mode; `Off` disables.
+    pub loop_guard: LoopGuardMode,
 }
 
 impl Default for ServerConfig {
@@ -79,6 +84,8 @@ impl Default for ServerConfig {
             reasoning_field: ReasoningField::default(),
             heartbeat_secs: 15,
             force_include_usage: false,
+            thinking_budget: None,
+            loop_guard: LoopGuardMode::Off,
         }
     }
 }
@@ -86,6 +93,7 @@ impl Default for ServerConfig {
 #[derive(Clone)]
 pub struct AppState {
     config: Arc<ServerConfig>,
+    guard: GuardConfig,
     engine: Arc<dyn InferenceEngine>,
     tokenizer: Arc<dyn Tokenizer>,
     format: Arc<dyn ChatFormat + Send + Sync>,
@@ -94,7 +102,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Fails if the engine's model has no chat format.
+    /// Fails if the engine's model has no chat format or guard settings are invalid.
     pub fn new(
         config: ServerConfig,
         engine: Arc<dyn InferenceEngine>,
@@ -106,6 +114,16 @@ impl AppState {
                 format!("no chat format for model '{}'", engine.model_name()),
             )
         })?;
+        let budgets = parse_budgets(config.thinking_budget.as_deref())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let guard = GuardConfig {
+            budgets,
+            mode: config.loop_guard,
+            ..GuardConfig::default()
+        };
+        guard
+            .validate()
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let model = config
             .served_model_name
             .as_deref()
@@ -113,6 +131,7 @@ impl AppState {
             .into();
         Ok(Self {
             config: Arc::new(config),
+            guard,
             format: Arc::from(family.format()),
             engine,
             tokenizer,

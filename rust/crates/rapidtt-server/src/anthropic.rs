@@ -239,6 +239,7 @@ fn to_chat(body: &Map<String, Value>) -> Result<Map<String, Value>, ApiError> {
                         _ => "low",
                     };
                     chat.insert("reasoning_effort".into(), json!(effort));
+                    chat.insert("thinking_budget".into(), json!(budget));
                 }
             }
             Some("disabled") => {

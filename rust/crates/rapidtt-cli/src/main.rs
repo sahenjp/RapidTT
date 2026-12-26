@@ -1,12 +1,17 @@
 //! The `rapidtt` command: level fits, serving and kernel checks.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rapidtt_core::{levels_for_machine, parse_model_spec, MachineInfo, MockEngine};
-use rapidtt_server::{ReasoningField, ServerConfig, ThinkingMode};
+use rapidtt_hw::{
+    build_graph, GraphOptions, LayoutPlan, MachineSpec, MeshTopology, ModelArchSpec, ModelFamily,
+    ModelGraphPlan, PrecisionSpec, RoomBudget,
+};
+use rapidtt_server::{LoopGuardMode, ReasoningField, ServerConfig, ThinkingMode};
 
 mod bench;
 
@@ -33,6 +38,14 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         machine: Option<PathBuf>,
     },
+    /// Build and validate a Blackhole P150A dispatch graph and memory plan
+    Plan {
+        #[arg(value_name = "MODEL[:LEVEL]")]
+        model: String,
+        /// Number of Blackhole P150A cards (1, 2, or 4)
+        #[arg(long)]
+        cards: Option<usize>,
+    },
     /// Check and time the native host kernels
     Bench {
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..))]
@@ -52,6 +65,13 @@ enum ReasoningArg {
 enum ThinkingArg {
     Thinking,
     Chat,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum LoopGuardArg {
+    Off,
+    Think,
+    All,
 }
 
 #[derive(Args)]
@@ -91,6 +111,12 @@ struct ServeArgs {
     heartbeat: u64,
     #[arg(long)]
     force_include_usage: bool,
+    /// Cap reasoning tokens (`N` or `low=N,high=N,max=N,default=N`)
+    #[arg(long)]
+    thinking_budget: Option<String>,
+    /// Halt repetitive generation (`off`, `think`, or `all`)
+    #[arg(long, value_enum, default_value_t = LoopGuardArg::Off)]
+    loop_guard: LoopGuardArg,
 }
 
 fn levels(name: &str, cards: Option<usize>, file: Option<&Path>) -> CliResult {
@@ -133,6 +159,149 @@ fn levels(name: &str, cards: Option<usize>, file: Option<&Path>) -> CliResult {
     Ok(())
 }
 
+const PLAN_HOST_RAM_GIB: usize = 128;
+
+fn build_model_plan(
+    name: &str,
+    cards: Option<usize>,
+) -> Result<(ModelArchSpec, PrecisionSpec, ModelGraphPlan), String> {
+    let (core_spec, profile) = parse_model_spec(name).map_err(|e| e.to_string())?;
+    let arch = ModelArchSpec::by_id(core_spec.id).map_err(|e| e.to_string())?;
+    let precision = PrecisionSpec::for_model(arch.id, profile.level).map_err(|e| e.to_string())?;
+    let opts = GraphOptions::default();
+
+    let total_cards = match cards {
+        Some(n) => n,
+        None => [1usize, 2, 4]
+            .into_iter()
+            .find(|&n| {
+                let Ok(layout) = LayoutPlan::preset(&arch, n) else {
+                    return false;
+                };
+                let pcie = vec![[5, 16]; layout.cards_per_rank];
+                let Ok(machine) = MachineSpec::cluster_p150a(
+                    layout.ranks,
+                    layout.cards_per_rank,
+                    PLAN_HOST_RAM_GIB,
+                    pcie,
+                ) else {
+                    return false;
+                };
+                RoomBudget::solve(
+                    &arch,
+                    &precision,
+                    &machine,
+                    &layout,
+                    opts.include_vision,
+                    opts.slots,
+                )
+                .is_ok_and(|room| room.fits)
+            })
+            .unwrap_or(4),
+    };
+
+    let layout = LayoutPlan::preset(&arch, total_cards).map_err(|e| e.to_string())?;
+    let pcie = vec![[5, 16]; layout.cards_per_rank];
+    let machine =
+        MachineSpec::cluster_p150a(layout.ranks, layout.cards_per_rank, PLAN_HOST_RAM_GIB, pcie)
+            .map_err(|e| e.to_string())?;
+    let plan =
+        build_graph(&arch, &machine, &precision, &layout, &opts).map_err(|e| e.to_string())?;
+    Ok((arch, precision, plan))
+}
+
+fn format_gib(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+}
+
+fn format_kib(bytes: u32) -> f64 {
+    bytes as f64 / 1024.0
+}
+
+fn plan(name: &str, cards: Option<usize>) -> CliResult {
+    let (arch, precision, plan) = build_model_plan(name, cards)?;
+    let room = &plan.room_report;
+    let family = match plan.family {
+        ModelFamily::V41 => "v41",
+        ModelFamily::Nn => "nn",
+    };
+    let topology = match plan.topology {
+        MeshTopology::Single => "single",
+        MeshTopology::Pair1x2 => "pair-1x2",
+        MeshTopology::Hosts2x1 => "hosts-2x1",
+        MeshTopology::Mesh2x2 => "mesh-2x2",
+        MeshTopology::OneHost2x2 => "one-host-2x2",
+    };
+    let unique_kernels = plan
+        .programs
+        .iter()
+        .map(|p| p.kernel_id)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let min_avail_gddr = room
+        .gddr_available_for_experts_bytes
+        .iter()
+        .copied()
+        .min()
+        .unwrap_or(0);
+    let fit_status = if room.fits {
+        "fits".to_string()
+    } else {
+        format!("short by {:.2} GiB", format_gib(room.missing_gddr_bytes))
+    };
+
+    println!(
+        "Model:      {}:{} (family={family}, layers={}, hidden={}, vocab={})",
+        arch.id.as_str(),
+        precision.level,
+        arch.depth,
+        arch.hidden,
+        arch.vocab
+    );
+    println!(
+        "Cluster:    {} P150A card(s), layout={}, topology={topology}, host_ram={} GiB/host",
+        room.total_cards, plan.layout_name, PLAN_HOST_RAM_GIB
+    );
+    println!(
+        "Programs:   {} total ({unique_kernels} unique kernels, {} mesh routes, batch_rows={})",
+        plan.programs.len(),
+        plan.mesh_routes.len(),
+        plan.batch_rows
+    );
+    println!(
+        "L1 & Ring:  peak {:.1} KiB / usable {:.1} KiB per core | ring {:.1} KiB ({} placements, stall {} ns)",
+        format_kib(plan.peak_l1_per_core),
+        format_kib(room.usable_l1_per_core_bytes),
+        format_kib(plan.kernel_ring_size),
+        plan.kernel_placements.len(),
+        plan.kernel_ring_stall_ns
+    );
+    println!(
+        "GDDR:       {fit_status} | {:.2} GiB/card total, {:.2} GiB reserved, {:.2} GiB free/card, {:.2} GiB DRAM traffic",
+        format_gib(room.gddr_per_card_bytes),
+        format_gib(room.gddr_reserved_per_card_bytes),
+        format_gib(min_avail_gddr),
+        format_gib(plan.total_dram_bytes)
+    );
+    println!(
+        "Host & KV:  experts {:.2} GiB / host budget {:.2} GiB (spill {:.2} GiB) | est_kv_pages={}",
+        format_gib(room.host_experts_bytes),
+        format_gib(room.host_ram_budget_bytes),
+        format_gib(room.experts_spill_to_gddr_bytes),
+        room.estimated_kv_pages
+    );
+    if let Some(tree) = &plan.spec_tree_plan {
+        println!(
+            "Subsystems: spec_tree(width={}, chain={}), engram={}, weight_ring={}",
+            tree.width,
+            tree.chain_len,
+            plan.engram_plan.is_some(),
+            plan.weight_ring_plan.is_some()
+        );
+    }
+    Ok(())
+}
+
 fn serve(args: ServeArgs) -> CliResult {
     let (spec, profile) = parse_model_spec(&args.model).map_err(|e| e.to_string())?;
     eprintln!(
@@ -166,6 +335,12 @@ fn serve(args: ServeArgs) -> CliResult {
         },
         heartbeat_secs: args.heartbeat,
         force_include_usage: args.force_include_usage,
+        thinking_budget: args.thinking_budget.filter(|s| !s.is_empty()),
+        loop_guard: match args.loop_guard {
+            LoopGuardArg::Off => LoopGuardMode::Off,
+            LoopGuardArg::Think => LoopGuardMode::Think,
+            LoopGuardArg::All => LoopGuardMode::All,
+        },
     };
     let engine = Arc::new(MockEngine::new(spec.id).map_err(|e| e.to_string())?);
 
@@ -189,6 +364,7 @@ fn main() -> ExitCode {
             cards,
             machine,
         } => levels(&model, cards, machine.as_deref()),
+        Cmd::Plan { model, cards } => plan(&model, cards),
         Cmd::Bench { iters } => bench::run(iters as usize),
     };
     match done {
@@ -197,5 +373,31 @@ fn main() -> ExitCode {
             eprintln!("rapidtt: {why}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plans_all_five_models() {
+        for model in [
+            "deepseek-v4.1-flash",
+            "muse-glimmer-1.5",
+            "qwen4-35b-a3b",
+            "mistral-5-nano",
+            "mistral-5-flash",
+        ] {
+            let (arch, _, plan) = build_model_plan(model, None).unwrap();
+            assert_eq!(arch.id.as_str(), model);
+            assert!(plan.room_report.fits, "{model} should fit default plan");
+            assert_eq!(plan.kernel_placements.len(), plan.programs.len());
+            assert!(plan.kernel_ring_stall_ns >= 0);
+        }
+
+        let (_, _, two_card) = build_model_plan("qwen4-35b-a3b", Some(2)).unwrap();
+        assert_eq!(two_card.layout_name, "1x2");
+        assert!(build_model_plan("qwen4-35b-a3b", Some(3)).is_err());
     }
 }

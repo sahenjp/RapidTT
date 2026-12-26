@@ -1,7 +1,10 @@
 //! Request-to-engine pipeline shared by both APIs.
 
 use axum::http::StatusCode;
-use rapidtt_core::{FinishReason, GenerateRequest, ModelSpec, SamplingParams, StreamChunk};
+use rapidtt_core::think_guard::GuardReason;
+use rapidtt_core::{
+    FinishReason, GenerateRequest, ModelSpec, SamplingParams, StreamChunk, ThinkGuard,
+};
 use rapidtt_formats::{
     ChatRequest, Delta, ParsedToolCall, Prompt, ReplyParser, StopMatcher, ThinkingMode,
 };
@@ -15,6 +18,7 @@ use crate::AppState;
 /// Everything of a request beyond what prompt rendering reads.
 pub(crate) struct Options {
     pub max_tokens: Option<usize>,
+    pub thinking_budget: Option<usize>,
     pub sampling: SamplingParams,
     pub stops: Vec<String>,
     pub include_stop: bool,
@@ -92,6 +96,12 @@ impl Options {
             Some(n) if n < 1 => return Err(ApiError::bad("max_tokens must be a positive integer")),
             n => n.map(|n| n as usize),
         };
+        let thinking_budget = match integer(body, "thinking_budget")? {
+            Some(n) if n < 1 => {
+                return Err(ApiError::bad("thinking_budget must be a positive integer"))
+            }
+            n => n.map(|n| n as usize),
+        };
         if whole(body, "n")?.is_some_and(|n| n != 1) {
             return Err(ApiError::bad("only n=1 is supported"));
         }
@@ -144,11 +154,29 @@ impl Options {
 
         Ok(Self {
             max_tokens,
+            thinking_budget,
             sampling,
             stops: stop_strings(body)?,
             include_stop: boolean(body, "include_stop_str_in_output", false)?,
             parallel_tool_calls: boolean(body, "parallel_tool_calls", true)?,
         })
+    }
+}
+
+fn reasoning_effort_value(chat: &ChatRequest) -> Option<u32> {
+    let value = chat
+        .chat_template_kwargs
+        .as_ref()
+        .and_then(|kw| kw.get("reasoning_effort"))
+        .or(chat.reasoning_effort.as_ref())?;
+    if let Some(n) = value.as_u64() {
+        return u32::try_from(n).ok();
+    }
+    match value.as_str()?.trim().to_ascii_lowercase().as_str() {
+        "low" | "minimal" => Some(50),
+        "medium" | "high" | "xhigh" => Some(75),
+        "max" => Some(100),
+        _ => None,
     }
 }
 
@@ -217,6 +245,9 @@ pub(crate) struct Run {
     hidden: Vec<i32>,
     /// Deltas of forced text, sent with the first step.
     pending: Vec<Delta>,
+    guard: Option<ThinkGuard>,
+    reasoning_tokens: usize,
+    in_content: bool,
     max_tokens: usize,
     done: bool,
     length: bool,
@@ -232,10 +263,14 @@ impl Run {
         chat: ChatRequest,
         opts: Options,
     ) -> Result<Self, ApiError> {
+        let effort = reasoning_effort_value(&chat);
         let prompt = render(state, chat)?;
         if !prompt.images.is_empty() {
             return Err(ApiError::bad("images are not supported by this server"));
         }
+        let guard = state
+            .guard
+            .for_request(prompt.thinking, effort, opts.thinking_budget)?;
         let mut tokens = state.tokenizer.encode(&prompt.pieces);
         if let Some(forced) = &prompt.forced {
             tokens.extend(state.tokenizer.encode_model_text(forced));
@@ -292,6 +327,9 @@ impl Run {
             parallel: opts.parallel_tool_calls,
             hidden,
             pending,
+            guard,
+            reasoning_tokens: 0,
+            in_content: !prompt.thinking,
             max_tokens,
             done: false,
             length: false,
@@ -316,11 +354,20 @@ impl Run {
             Some(Ok(chunk)) => {
                 self.completion_tokens += 1;
                 self.cached_tokens = self.cached_tokens.max(chunk.cached_tokens);
+                let before = deltas.len();
                 if !self.hidden.contains(&chunk.token_id) {
                     let text = self.stop.push(&self.decoder.push(chunk.token_id));
                     deltas.extend(self.parser.push(&text));
                 }
-                if self.stop.hit().is_some() {
+                if let Some(reason) = self.observe_guard(chunk.token_id, &deltas[before..]) {
+                    self.length = true;
+                    tracing::debug!(
+                        ?reason,
+                        reasoning_tokens = self.reasoning_tokens,
+                        "think guard triggered"
+                    );
+                    self.close(&mut deltas);
+                } else if self.stop.hit().is_some() {
                     self.close(&mut deltas);
                 } else if chunk.finished {
                     self.length = matches!(
@@ -348,6 +395,26 @@ impl Run {
             });
         }
         Some(Ok(deltas))
+    }
+
+    fn observe_guard(&mut self, token_id: i32, new_deltas: &[Delta]) -> Option<GuardReason> {
+        let guard = self.guard.as_mut()?;
+        let has_reasoning = new_deltas.iter().any(|d| matches!(d, Delta::Reasoning(_)));
+        let has_content = new_deltas.iter().any(|d| !matches!(d, Delta::Reasoning(_)));
+        if has_reasoning {
+            self.reasoning_tokens += 1;
+            if let Some(reason) = guard.reasoning(token_id, self.reasoning_tokens) {
+                return Some(reason);
+            }
+        }
+        if has_content {
+            self.in_content = true;
+            return guard.content(token_id);
+        }
+        if !has_reasoning && self.in_content {
+            return guard.content(token_id);
+        }
+        None
     }
 
     fn close(&mut self, deltas: &mut Vec<Delta>) {
