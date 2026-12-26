@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: C11 / ASM / C++20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure and build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j"$(nproc)"
+
+      - name: Check ABI exports and TLS size
+        run: |
+          test "$(nm -D --defined-only build/csrc/librapidtt_c.so | grep -c 'rapid_asm_' || true)" -eq 0
+          test "$(nm -D --defined-only build/csrc/librapidtt_c.so | grep -c ' rapid_')" -eq 49
+          tls_hex=$(readelf -lW build/csrc/librapidtt_c.so | awk '$1 == "TLS" { print $6 }')
+          if [ -n "$tls_hex" ]; then
+            tls_bytes=$((tls_hex))
+            test "$tls_bytes" -le 64
+          fi
+
+      - name: Run CTest suite
+        run: ctest --test-dir build --output-on-failure
+
+  rust:
+    name: Rust workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust -> target
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path rust/Cargo.toml --all -- --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --manifest-path rust/Cargo.toml --workspace
+
+      - name: CLI smoke check
+        run: |
+          ./bin/rapidtt --version
+          ./bin/rapidtt levels qwen4-35b-a3b
+          ./bin/rapidtt bench --iters 5
